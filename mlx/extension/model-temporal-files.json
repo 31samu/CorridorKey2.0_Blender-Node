@@ -1,0 +1,22 @@
+{
+  "720-four": {
+    "fp16/768x1280-t4/stage1/graph.json": {
+      "size": 1036035,
+      "git_sha1": "992498a4a6e07fc397cb337eb22dc9ee17707460"
+    },
+    "fp16/768x1280-t4/stage1/weights.safetensors": {
+      "size": 927368577,
+      "sha256": "6f4ceb30e962aaf9b7b8775c95a1cfcb4076a77f88ef7405b4452ced02713077"
+    }
+  },
+  "1024-four": {
+    "fp16/1024x1536-t4/stage1/graph.json": {
+      "size": 1036154,
+      "git_sha1": "b0f536d5c288698d577a2a3e0406e39eaed3c605"
+    },
+    "fp16/1024x1536-t4/stage1/weights.safetensors": {
+      "size": 927369141,
+      "sha256": "ba8630f12da790621bdeabf59c0b67ad4083fefad63cea51bbf94af229a4169d"
+    }
+  }
+}

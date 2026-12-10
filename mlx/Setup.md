@@ -2,8 +2,8 @@
 
 To build a test ZIP from source, run `blender --command extension build --source-dir mlx/extension --output-dir <folder>` from the repository root. Use an existing folder outside the repository for the output.
 
-1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.1.zip?raw=true).
-2. Enable **Allow Online Access** in Blender. Under **Preferences → Add-ons**, expand **CorridorKey MLX Node** and click **Set Up CorridorKey**. Automatic setup requires macOS 26 or later. It downloads about 2.8 GB for the runtime and 720p model. To install both models in one pass, check **Also download the 1536 × 1024 model** before clicking **Download and Install**. The combined download is about 4.1 GB.
+1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.3.zip?raw=true).
+2. Enable **Allow Online Access** in Blender. Under **Preferences → Add-ons → CorridorKey MLX Node → Models**, click **Set Up Runtime & 720p Model**. Automatic setup requires macOS 26 or later. It downloads about 2.8 GB for the runtime and 720p Single Frame model. To install both Single Frame models in one pass, check **Also download the 1536 × 1024 model** in the setup dialog. The combined download is about 4.1 GB.
 3. In the scene compositor or a Sequencer strip’s Compositor modifier, choose **Add → Keying → CorridorKey2.0 (MLX)**. Connect the footage to **Image**, choose a model resolution and frame range, then click **Analyze**. The frame range fills from the strip, the linked Image node, or the scene. The bake fits the source into the selected canvas without stretching it.
 
 ### Hints, masks, and outputs
@@ -18,7 +18,11 @@ Connect **Image** to the **Foreground** input of an **Alpha Over** node, or to *
 
 Both model resolutions use mixed FP16. The **1280 × 720** setting bakes into a 1280 × 720 canvas and the backend pads it to 1280 × 768 for inference. The image input can bake larger or smaller sources at the selected working resolution.
 
-For the **1536 × 1024** setting, click **Download 1536 × 1024 Model** in the add-on preferences. It adds the profile to your active model folder and reuses matching weights from the installed 720p profile. With the 720p model already installed, the additional download is about 1.33 GB. A 16:9 source fits into this canvas at 1536 × 864, with space above and below.
+The **Models** table shows which modes are installed for each resolution. **Open Model Folder** opens the active model location in Finder. In the **1536 × 1024** row, use **Single Frame → Download** to install the base profile. It reuses matching weights from the installed 720p profile. With the 720p model already installed, the additional download is about 1.33 GB. A 16:9 source fits into this canvas at 1536 × 864, with space above and below.
+
+**Single Frame** is the default under **Time Awareness**. To enable **Four Frames**, download it in the row for your working resolution. Each download adds about 0.93 GB to its matching Single Frame model. Four-frame windows advance two frames at a time and overlap. Bakes shorter than four frames use Single Frame. An explicit **All Frames** alpha hint takes priority where windows overlap. If a model download stops partway through, use **Resume** in its table cell.
+
+Use **Node Defaults** in the add-on preferences to set the starting screen, working resolution, time awareness, despill strength, hint confidence, and hint frame mode for new nodes. Saved nodes keep their own settings.
 
 ### Custom paths and cache
 
@@ -28,5 +32,4 @@ Setup stores the runtime and models in Blender’s per-extension user folder. An
 
 If setup fails, check the `setup-*.log` path reported in Blender. For bake or inference failures, check `analysis.log` inside the job’s cache folder.
 
-![Extension preferences](../images/settings.webp)
 ![Download dialog](../images/download.webp)

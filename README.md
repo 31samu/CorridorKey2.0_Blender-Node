@@ -3,18 +3,15 @@
 
 ### important stuff
   
-This is a blender add-on integration of CorridorKEy2.0 by Niko Pueringer ([github](https://github.com/nikopueringer/CorridorKey2.0)), though not affiliated with him.   
-This extension was made using AI, if you want to stay away from anything related to it, I totally understand.
+This is a blender add-on integration of CorridorKEy2.0 by Niko Pueringer [↗](https://github.com/nikopueringer/CorridorKey2.0) and includes Peter Teravskis' MLX port [↗](https://github.com/peterteravskis/corridorkey-v2-mlx) in that version of the extension. It is not affiliated with them.
 
-The [MLX edition](mlx/README.md) is the Apple Silicon build, based on Peter Teravskis’s MLX port ([github](https://github.com/peterteravskis/corridorkey-v2-mlx)).\
-While much more performant for Apple Silicon, feature-wise this implementation is very limited.\
-**[-> Download MLX for Apple Silicon](mlx/corridorkey_mlx_compositor-0.4.1.zip?raw=true)**
-
-The [universal PyTorch edition](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA.\
-Apple Silicon takes a substantial performance hit and Windows still needs testing on RTX hardware.\
+The universal PyTorch edition [↗](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Apple Silicon takes a substantial performance hit and Windows still needs testing.\
 **[-> Download PyTorch Universal](pytorch/corridorkey_mps_compositor-0.5.8.zip?raw=true)**
 
-[Performance measurements](performance.md) record local timings and memory use.
+While much more performant for Apple Silicon, feature-wise this implementation is very limited.\
+**[-> Download MLX for Apple Silicon](mlx/corridorkey_mlx_compositor-0.4.3.zip?raw=true)**
+
+Performance measurements [↗](performance.md) record local timings and memory use.
 
 ### specifics
 
@@ -42,3 +39,5 @@ The biggest annoyance by far is that extension nodes such as this one don't show
 
 I'd love to release this on the blender extensions platform but due to licensing conflicts and external code downloading/running, this probably won't happen.\
 I will consider this project pre-1.0.0 as long as it is not feature complete and largely untested.
+
+This extension was made using AI, if you want to stay away from anything related to it, I totally understand.

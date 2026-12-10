@@ -7,14 +7,18 @@ from pathlib import Path
 import re
 
 from .sequences import DESPILLED_FOREGROUND, KEYED_FRAMES, RAW_FOREGROUND, OutputSequence
+from .setup_runtime import MODEL_LABELS, model_ready
 
 PROFILE_ITEMS = (
     ("720", "1280 × 720", "Use the 768 × 1280 FP16 profile"),
     ("1024", "1536 × 1024", "Use the optional 1024 × 1536 FP16 profile"),
 )
 PROFILE_SIZES = {"720": (768, 1280, 720), "1024": (1024, 1536, 1024)}
-LARGE_MODEL_FILES = json.loads(Path(__file__).with_name("model-1536x1024-files.json").read_text())
 SCREEN_ITEMS = (("green", "Green", ""), ("blue", "Blue", ""))
+TIME_AWARENESS_ITEMS = (
+    ("1", "Single Frame", "Analyze one frame per Stage 1 window"),
+    ("4", "Four Frames", "Analyze overlapping four-frame windows. Shorter bakes use Single Frame"),
+)
 OUTPUTS = (
     ("cutout", KEYED_FRAMES, "STRAIGHT"),
     ("fg", DESPILLED_FOREGROUND, "NONE"),
@@ -29,19 +33,16 @@ def bake_size(profile):
     return width, height
 
 
-def large_model_ready(models):
-    return all((models / name).is_file() for name in LARGE_MODEL_FILES)
+def stage1_window(temporal, frame_count):
+    return 4 if temporal == "4" and frame_count >= 4 else 1
 
 
-def validate_runtime(executable, models, profile):
+def validate_runtime(executable, models, profile, window=1):
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("Choose the executable corridorkey-mlx in the backend environment.")
-    height, width, _ = PROFILE_SIZES[profile]
-    profile_folder = f"{height}x{width}-t1"
-    if profile == "1024" and not large_model_ready(models):
-        raise ValueError("Download the 1536 × 1024 model in the extension preferences first.")
-    if not (models / "fp16" / profile_folder / "stats.json").is_file():
-        raise ValueError(f"FP16 profile {profile_folder} is missing from the model folder.")
+    for group in (profile, f"{profile}-four") if window == 4 else (profile,):
+        if not model_ready(models, group):
+            raise ValueError(f"Download {MODEL_LABELS[group]} under Models in the extension preferences.")
 
 
 def geometry_python(executable):
@@ -54,13 +55,14 @@ def geometry_python(executable):
 def analysis_command(executable, models, config, destination, screen, profile):
     height, width, _ = PROFILE_SIZES[profile]
     source = Path(config["destination"])
+    window = config["stage1_window"]
     command = [
         str(executable), "--model-root", str(models),
         "--input", str(source), "--output-dir", str(destination),
         "--height", str(height), "--width", str(width),
         "--precision", "fp16", "--screen", screen,
         "--despill-strength", str(config["despill_strength"]),
-        "--hann-chunk", "1", "--hann-stride", "1",
+        "--hann-chunk", str(window), "--hann-stride", str(max(1, window // 2)),
         "--image-sequence", "--outputs", *(folder for folder, _, _ in OUTPUTS),
     ]
     if hint := config.get("hint"):

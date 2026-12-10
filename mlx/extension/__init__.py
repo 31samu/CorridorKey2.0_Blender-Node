@@ -10,7 +10,7 @@ import subprocess
 import uuid
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences, CompositorNodeCustomGroup, Operator
 
 from . import mlx_backend as backend
@@ -31,6 +31,8 @@ FIRST_FRAME = "First Frame"
 ALL_FRAMES = "All Frames"
 ANALYSIS_SETTINGS = "Analysis Settings"
 HINT_DESCRIPTION = "Rough alpha for Start Frame or every analyzed frame. A white overlay previews the hint."
+DEFAULT_HINT_CONFIDENCE = 0.8
+DEFAULT_DESPILL = 1.0
 GARBAGE_MASK = "Garbage Mask"
 PREVIEW_NODE = "Mask Preview"
 BAKE_PROGRESS = re.compile(rb"^Bake (\d+)/(\d+)$", re.MULTILINE)
@@ -126,10 +128,32 @@ class CorridorKeyPreferences(AddonPreferences):
         default=False,
     )
     show_advanced: BoolProperty(name="Advanced", default=False)
+    default_screen: EnumProperty(name="Screen", items=backend.SCREEN_ITEMS, default="green")
+    default_profile: EnumProperty(name="Model resolution", items=backend.PROFILE_ITEMS, default="720")
+    default_temporal: EnumProperty(name="Time Awareness", items=backend.TIME_AWARENESS_ITEMS, default="1")
+    default_despill_strength: FloatProperty(
+        name=DESPILL_STRENGTH, subtype="FACTOR", min=0.0, max=1.0, default=DEFAULT_DESPILL,
+    )
+    default_hint_confidence: FloatProperty(
+        name=HINT_CONFIDENCE, subtype="FACTOR", min=0.0, max=1.0, default=DEFAULT_HINT_CONFIDENCE,
+    )
+    default_hint_frames: EnumProperty(
+        name=HINT_FRAMES,
+        items=(("FIRST", FIRST_FRAME, "Sample at Start Frame"), ("ALL", ALL_FRAMES, "Sample every analyzed frame")),
+        default="FIRST",
+    )
 
     def draw(self, context):
         layout = self.layout
         setup_ui.draw_setup(layout, self)
+        defaults = layout.box()
+        defaults.label(text="Node Defaults")
+        defaults.prop(self, "default_screen")
+        defaults.prop(self, "default_profile")
+        defaults.prop(self, "default_temporal")
+        defaults.prop(self, "default_despill_strength", slider=True)
+        defaults.prop(self, "default_hint_confidence", slider=True)
+        defaults.prop(self, "default_hint_frames")
         row = layout.row(align=True)
         row.alignment = "LEFT"
         row.prop(self, "show_advanced", emboss=False, icon="TRIA_DOWN" if self.show_advanced else "TRIA_RIGHT")
@@ -154,6 +178,7 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         name="Model resolution",
         items=backend.PROFILE_ITEMS,
     )
+    temporal: EnumProperty(name="Time Awareness", items=backend.TIME_AWARENESS_ITEMS, default="1")
     status: StringProperty()
 
     def init(self, context):
@@ -173,6 +198,14 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         update_image_output(tree)
         self.node_tree = tree
         self.inputs[HINT_FRAMES].default_value = FIRST_FRAME
+        if addon := bpy.context.preferences.addons.get(ADDON_ID):
+            prefs = addon.preferences
+            self.screen = prefs.default_screen
+            self.profile = prefs.default_profile
+            self.temporal = prefs.default_temporal
+            self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
+            self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
+            self.inputs[HINT_FRAMES].default_value = ALL_FRAMES if prefs.default_hint_frames == "ALL" else FIRST_FRAME
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.width = 245
 
@@ -195,7 +228,7 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         fields = layout.column()
         fields.enabled = job is None and not baked
         linked = image_is_linked(self)
-        for property_name, label in (("screen", "Screen"), ("profile", "Model resolution")):
+        for property_name, label in (("screen", "Screen"), ("profile", "Model resolution"), ("temporal", "Time Awareness")):
             field = fields.split(factor=0.52, align=True)
             field.label(text=label)
             field.prop(self, property_name, text="")
@@ -303,9 +336,9 @@ def organize_sockets(tree):
 def add_analysis_controls(tree, hint):
     interface = tree.interface
     for offset, (name, default, description) in enumerate((
-        (HINT_CONFIDENCE, 0.8, "How strongly the model follows Alpha Hint during analysis"),
+        (HINT_CONFIDENCE, DEFAULT_HINT_CONFIDENCE, "How strongly the model follows Alpha Hint during analysis"),
         (HINT_FRAMES, None, "Sample the hint at Start Frame or at every analyzed frame"),
-        (DESPILL_STRENGTH, 1.0, "How much green or blue spill to remove during analysis. Clear the bake to change it."),
+        (DESPILL_STRENGTH, DEFAULT_DESPILL, "How much green or blue spill to remove during analysis. Clear the bake to change it."),
     ), start=1):
         socket = interface.new_socket(
             name=name, in_out="INPUT",
@@ -497,6 +530,7 @@ def bake_config(context, node, destination, bake_size):
         "source_node": link.from_node.name,
         "source_socket": link.from_socket.identifier,
         "despill_strength": analysis_setting(node, DESPILL_STRENGTH),
+        "stage1_window": backend.stage1_window(node.temporal, last - node.start_frame + 1),
     }
     hint = image_input_link(node, socket_name=ALPHA_HINT)
     confidence = analysis_setting(node, HINT_CONFIDENCE) if hint else 0.0
@@ -556,9 +590,9 @@ class CorridorKeyAnalyze(Operator):
         self.snapshot = None
         try:
             executable, model_root = setup_ui.analysis_paths(prefs)
-            backend.validate_runtime(executable, model_root, node.profile)
             destination = cache_root(prefs) / uuid.uuid4().hex
             config = bake_config(context, node, destination, backend.bake_size(node.profile))
+            backend.validate_runtime(executable, model_root, node.profile, config["stage1_window"])
             if config["context"] == "strip":
                 config["python"] = str(backend.geometry_python(executable))
             output = destination / "result"
@@ -595,6 +629,7 @@ class CorridorKeyAnalyze(Operator):
         self.node_pointer = node.as_pointer()
         self.start_frame = config["first"]
         self.frame_count = config["last"] - config["first"] + 1
+        self.short_temporal_bake = node.temporal == "4" and config["stage1_window"] == 1
         self.area = context.area
         self.window_manager = context.window_manager
         self.cancelled = False
@@ -681,6 +716,8 @@ class CorridorKeyAnalyze(Operator):
 
             publish_sequences(self.node, self.sequences, self.start_frame, self.frame_count)
             self.node.status = f"{self.frame_count} frames analysed"
+            if self.short_temporal_bake:
+                self.node.status += " · Single Frame"
             return {"FINISHED"}
         except (OSError, RuntimeError, ValueError) as error:
             self.node.status = "Could not load the result."

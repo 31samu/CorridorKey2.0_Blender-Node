@@ -23,6 +23,22 @@ MODEL_REVISION = "3c75d4756579e2bdd21307c64a1af381bde1cdc1"
 MODEL_URL = f"https://huggingface.co/cdelta/CorridorKey-v2-MLX-fp16/resolve/{MODEL_REVISION}/"
 MODEL_FILES = json.loads(Path(__file__).with_name("setup-model-files.json").read_text())
 LARGE_MODEL_FILES = json.loads(Path(__file__).with_name("model-1536x1024-files.json").read_text())
+TEMPORAL_MODEL_FILES = json.loads(Path(__file__).with_name("model-temporal-files.json").read_text())
+MODEL_GROUPS = {"720": MODEL_FILES, "1024": LARGE_MODEL_FILES, **TEMPORAL_MODEL_FILES}
+MODEL_LABELS = {
+    "720": "1280 × 720 Single Frame",
+    "1024": "1536 × 1024 Single Frame",
+    "720-four": "1280 × 720 Four Frames",
+    "1024-four": "1536 × 1024 Four Frames",
+}
+
+
+def model_ready(models, group):
+    return models is not None and all(
+        (models / name).is_file()
+        for name in MODEL_GROUPS[group]
+        if name.startswith("fp16/") and not name.endswith("/provenance.json")
+    )
 
 
 def verified(path, digest):
@@ -136,26 +152,32 @@ def bytes_on_disk(path):
     return 0
 
 
-def install_large_model(models, step=2):
-    print(f"SETUP {step} Downloading 1536 × 1024 model", flush=True)
+def install_model(models, group, step=2):
+    if group.endswith("-four") and not model_ready(models, group.split("-")[0]):
+        raise ValueError("Download the matching Single Frame model first.")
+    models.mkdir(parents=True, exist_ok=True)
+    print(f"SETUP {step} Downloading {MODEL_LABELS[group]} model", flush=True)
     downloads = []
-    for name, metadata in LARGE_MODEL_FILES.items():
+    for name, metadata in MODEL_GROUPS[group].items():
         target = models / name
         existing = models / name.replace("1024x1536-t1", "768x1280-t1")
         digest = metadata.get("sha256") or metadata["git_sha1"]
-        if not target.exists() and verified(existing, digest):
+        if group == "1024" and not target.exists() and verified(existing, digest):
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.hardlink_to(existing)
-        else:
-            downloads.append((name, target, digest, metadata["size"]))
+            try:
+                target.hardlink_to(existing)
+                continue
+            except OSError:
+                pass
+        downloads.append((name, target, digest, metadata["size"]))
     remaining = sum(max(0, size - bytes_on_disk(target)) for _, target, _, size in downloads)
     if shutil.disk_usage(models).free < remaining:
-        raise RuntimeError("There is not enough free space for the 1536 × 1024 model.")
+        raise RuntimeError(f"There is not enough free space for the {MODEL_LABELS[group]} model.")
     for name, target, digest, size in downloads:
         fetch(MODEL_URL + name, target, digest, size)
 
 
-def main(root, extra_models=None, include_large_model=False):
+def main(root, extra_models=None, include_large_model=False, model_group="1024"):
     root.mkdir(parents=True, exist_ok=True)
     with (root / "setup.lock").open("a") as lock:
         try:
@@ -165,9 +187,9 @@ def main(root, extra_models=None, include_large_model=False):
         if extra_models is None:
             install(root)
             if include_large_model:
-                install_large_model(root / "models", step=4)
+                install_model(root / "models", "1024", step=4)
         else:
-            install_large_model(extra_models)
+            install_model(extra_models, model_group)
 
 
 if __name__ == "__main__":
@@ -178,5 +200,6 @@ if __name__ == "__main__":
     model_options = parser.add_mutually_exclusive_group()
     model_options.add_argument("extra_models", type=Path, nargs="?")
     model_options.add_argument("--include-large-model", action="store_true")
+    parser.add_argument("--model-group", choices=MODEL_GROUPS, default="1024")
     args = parser.parse_args()
-    main(args.root, args.extra_models, args.include_large_model)
+    main(args.root, args.extra_models, args.include_large_model, args.model_group)
