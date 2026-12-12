@@ -3,26 +3,55 @@
 To build a test ZIP from source, run `blender --command extension build --source-dir pytorch/extension --output-dir <folder>` from the repository root. Use an existing folder outside the repository for the output.
 
 1. In Blender 5.3 or later, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP for this edition. Use Apple Silicon for MPS. For CUDA, use Windows x64, an NVIDIA RTX 30-series or newer GPU, a driver that supports CUDA 12.8, and at least 12 GB of free disk space. The current Windows build is for testing.
-2. Enable **Allow Online Access** in Blender. In **Preferences → Add-ons**, expand the experimental CorridorKey PyTorch add-on and click **Set Up CorridorKey**. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. The download is several GB. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
+2. Enable **Allow Online Access** in Blender. In **Preferences → Add-ons**, expand the CorridorKey PyTorch add-on and click **Set Up CorridorKey**. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. The download is several GB. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
 3. In the scene compositor, choose **Add → Keying → CorridorKey2.0 (MPS)** on Mac or **CorridorKey2.0 (CUDA)** on Windows. Connect the footage, set the scene render resolution and percentage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **More → Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
+
+### Updating from 0.5 on Apple Silicon
+
+Install the latest PyTorch ZIP and click **Update MPS Backend** in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/07d531d60252c963fa7c3a42c03ccfb7dd5b9da6), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the old backend folder because it still holds the models. Existing bakes remain usable.
+
+Until the update succeeds, analysis continues with the previous backend. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
+
+### Frame range and progress
+
+**Automatic Range** follows the selected strip’s trimmed range or the connected Image node’s **Start Frame** and **Frames**, including through reroutes. Stills use one frame. Other connections use the scene range. Hover over **Analyze** to check the frame numbers. If a movie shows one frame, check **Frames** on its Image node.
+
+**Custom Range** starts with the detected range and remembers your edits when you switch modes. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero. Reopen projects with existing custom bakes to use the saved frames without analyzing again.
+
+**Analyze** ignores render borders. The node shows elapsed time and estimates the time left in the current stage once enough progress samples arrive. If you reconnect the footage or change tracked inputs during analysis, the node warns you and leaves the completed files in **Cache Folder**. Run **Analyze** again for the new inputs.
+
+### Analysis settings
 
 **Time Awareness** defaults to **Automatic**. The runtime uses the working resolution, frame count, and GPU memory budget to pick the largest frame window it estimates will fit. **Single Frame** uses a window and step of 1. **Four Frames** uses a window of 4 and a step of 2. Stage 2 refines one frame per call. Choose **Clear Bake** to change the bake settings.
 
 Under **More → Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, or **All Frames** to sample it throughout the analysis range. **Alpha Hint Confidence** defaults to 0.95. Set it to zero to skip the hint during analysis.
 
-The node bakes and loads scene-linear EXR in Linear Rec.709. The model keys both green and blue screens. **Despill Strength** under **More** adjusts green despill and defaults to 0.85. Lower it if the cutout loses green you want to keep. For blue spill, set it to zero and use a blue despill step in the compositor.
+The node bakes and loads scene-linear EXR in Linear Rec.709. The model keys both green and blue screens. Under **More**, set **Screen** to **Green** or **Blue** and adjust **Despill Strength** (default 0.85). Changes update **Image** immediately after baking. Set strength to zero to keep the original foreground colors. **Matte**, **Edges** and **Raw Foreground** stay unchanged.
+
+Starting in 0.6.1, Blender applies despill to the cached raw foreground and uses the cutout’s alpha. The cached EXRs stay unchanged when you adjust despill. New cutout files have no baked-in despill. Existing 0.6.0 nodes with both cached sequences gain the controls when the project reopens. Outside a custom range, **Image** still shows the source.
 
 On MPS, you can also add the node in a top-level Sequencer strip compositor modifier. Movie and image strips are keyed at their source resolution. Blender applies the strip transforms and scene scaling during playback. Keep the frame range inside the selected strip.
 
-Use **Node Defaults** in the add-on preferences to set Time Awareness, Larger Batches on MPS, Despill Strength, Alpha Hint Confidence, and Hint Frames for newly added nodes. Saved nodes keep their own settings. Frame ranges are filled from the connected footage or scene.
+Use **Node Defaults** in the add-on preferences to set Time Awareness, Larger Batches on MPS, Screen, Despill Strength, Alpha Hint Confidence, and Hint Frames for newly added nodes. Saved nodes keep their own settings.
 
-In **Advanced**, **EXR Precision** sets the format for newly baked cutout and raw foreground files. **16-bit Float** keeps caches smaller. **32-bit Float** retains more precision. **Delete Cache Files on Clear Bake** is in the main add-on preferences.
+In **Advanced**, **EXR Precision** sets the format for newly baked cutout and raw foreground files. **16-bit Float** keeps caches smaller. **32-bit Float** retains more precision.
 
 ### MPS performance options
+
+The managed MPS fork adds two settings under **Advanced**. They apply to the next analysis.
+
+- **Optimize MPS Inference** defaults to on. The backend loads checkpoint tensors directly, drops unused prediction heads and converts linear and convolution weights to BF16. Turn it off to compare with the original loading and precision settings.
+- **Temporary Frame Cache (MiB)** defaults to zero (off). Set a disk budget to reuse decoded frames during analysis. A 720p clip needs 11.25 MiB per frame. The Analyze estimate includes this space when the clip fits the budget. The backend skips caching if the clip exceeds the budget or half the free space. It releases the temporary file when analysis ends.
 
 - Under the add-on's **Advanced** preferences, click **Build Native Attention** to compile and test the optional MPSGraph kernel. It requires macOS 15 or later and Apple's developer tools. A successful build enables **Use Native MPSGraph Attention**. You can turn it off to compare mattes with the standard PyTorch path. The runtime also uses the standard path if the optional library is unavailable or incompatible.
 - **Larger Batches** is available with **Single Frame** and **Four Frames**. It increases some internal batch sizes without changing the model, resolution, or frame window. Larger batches can use more memory. If a shot runs out of memory, clear the option and analyze again. **Automatic** continues to choose its own batch sizes.
 
 Use **Advanced → Custom Paths** to override the cache folder or select your own Python executable, CorridorKey checkout, and FFmpeg executable. To use native attention with an external MPS checkout, run that checkout's `scripts/build_mps_attention.py` in its Python environment, then enable **Use Native MPSGraph Attention**.
 
-For setup failures, see `setup-*.log` or `native-attention-*.log` in the runtime folder. For bake or inference failures, see `analysis.log` in the bake cache.
+### Cache and diagnostics
+
+In the add-on preferences, **Delete Cache Files on Clear Bake** and **Delete Cache Files on Node Deletion** are independent and off by default. Each removes the remaining cache for that bake unless this project still uses it or the folder contains unrecognized files. Undo cannot restore deleted files. Leave these options off if other projects need the same bake.
+
+The estimate in MB or GB on **Analyze** counts uncompressed input, hint and output frames. Scene bakes use the render resolution after applying the resolution percentage. MPS strip bakes use the strip’s native dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
+
+Enable **Delete Temporary Copies After Analysis** in the add-on preferences to remove CorridorKey’s temporary frames and hints once analysis succeeds. Your original videos, images and keyed outputs stay intact. Failed and cancelled jobs discard temporary frames and partial results, keeping the log and job settings. After analysis, **Cache Folder** appears beside **Clear Bake**. If analysis fails, open **Cache Folder** below the status message to find `analysis.log`. After a setup failure, use **Open Failed Setup Log** in the add-on preferences.

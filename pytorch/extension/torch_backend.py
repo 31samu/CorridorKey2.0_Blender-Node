@@ -38,6 +38,11 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
         "--frame_dir_linear", "--frame_dir_fps", str(fps),
         "--ffmpeg_bin", str(ffmpeg), "--temp_dir", str(output.parent / "scratch"),
     ]
+    if not USE_CUDA:
+        if config.get("mps_optimized"):
+            command.append("--mps_bf16")  # Includes fast loading.
+        if config.get("mps_cache_mb"):
+            command.extend(("--mps_cache_mb", str(config["mps_cache_mb"])))
     if (temporal := config["time_awareness"]) != "AUTO":
         frames = int(temporal)
         command.extend(("--hann_chunk", str(frames), "--hann_stride", str(max(1, frames // 2)), "--low_vram"))
@@ -75,3 +80,15 @@ def read_progress(data):
     if matches:
         current, total = matches[-1]
         return 2, "Analyzing windows", int(current), int(total)
+
+
+def preparation_message(data):
+    for marker, label in (
+        (b"Hann stage1:", "Analyzing windows"),
+        (b"frozen VFM prepass:", "Extracting features"),
+        (b"RVM continuous prepass:", "Preparing motion features"),
+        (b"Preparing temporary frame cache", "Decoding frames"),
+    ):
+        if marker in data:
+            return f"2/3 · {label}…"
+    return "2/3 · Loading model…"

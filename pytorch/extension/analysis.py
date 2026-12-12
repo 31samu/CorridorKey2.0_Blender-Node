@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Per-run cache, diagnostics and timing shared by the standalone editions."""
+
+import re
+import shutil
+import time
+
+
+def cache_estimate(frames, width, height, hint_frames, *, exr_dtype=None, native_pixels=0):
+    """Uncompressed plate, hint and output bytes. Scratch and compression vary."""
+    pixels = width * height
+    if exr_dtype:
+        # RGB float input, RGBA cutout and RGB foreground.
+        frame_bytes = pixels * (12 + 7 * (2 if exr_dtype == "half" else 4))
+    else:
+        # RGB16 plate, RGBA16 cutout and two RGB16 foregrounds. Strip
+        # processing temporarily holds native frames before fitting/restoring.
+        frame_bytes = 6 * pixels + 20 * max(pixels, native_pixels)
+    return frames * frame_bytes + hint_frames * 6 * max(pixels, native_pixels)
+
+
+def size_label(size):
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{max(1, round(size / 1e6))} MB"
+
+
+def contains_only_cache_files(directory):
+    """Refuse recursive deletion if someone stored other files in the job."""
+    metadata = {
+        "analysis.log", "bake.json", "matte-hint.png", "baked-input/geometry.json",
+        "result/settings.json", "result/baked-input_settings.txt",
+    }
+    frames = re.compile(
+        r"(?:baked-input/[0-9]+\.(?:exr|png)|matte-hints/[0-9]+\.png|"
+        r"result/(?:cutout|fg|raw_fg)/[0-9]+\.png|"
+        r"result/baked-input_(cutout|fg)_exr/\1_[0-9]+\.exr)"
+    )
+    for folder, dirs, files in directory.walk(on_error=raise_walk_error):
+        for name in files:
+            path = (folder / name).relative_to(directory).as_posix()
+            if name != ".DS_Store" and path not in metadata and not frames.fullmatch(path):
+                return False
+    return True
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def cleanup(directory, *, incomplete, discard_inputs, report):
+    # Only called with the fresh job directory created by this operator.
+    # Preserve analysis.log, bake.json and any unrelated files.
+    folders = ["scratch"]
+    files = ["bake.blend"]
+    if incomplete or discard_inputs:
+        folders.extend(("baked-input", "matte-hints"))
+        files.append("matte-hint.png")
+    if incomplete:
+        folders.append("result")
+    for name in folders + files:
+        path = directory / name
+        try:
+            if name in folders and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            report({"WARNING"}, f"Could not remove {path}: {error}")
+
+
+def log_tail(path):
+    with path.open("rb") as log:
+        log.seek(max(0, log.seek(0, 2) - 16384))
+        return log.read()
+
+
+def failure_message(log, baking):
+    try:
+        tail = log_tail(log).lower()
+    except OSError:
+        tail = b""
+    if b"no space left" in tail or b"not enough space" in tail:
+        return "Free space on the cache drive."
+    if b"out of memory" in tail or b"memoryerror" in tail:
+        return "Low memory. Try Single Frame."
+    if b"permission denied" in tail:
+        return "Check footage and cache permissions."
+    if b"filenotfounderror" in tail or b"no such file" in tail:
+        return "File missing. Check paths in the log."
+    return "Bake failed. Open the log." if baking else "Analysis failed. Open the log."
+
+
+def duration(seconds):
+    minutes, seconds = divmod(max(0, round(seconds)), 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+class Timing:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.stage = None
+        self.current = 0
+        self.remaining = None
+
+    def observe(self, stage, current, total):
+        now = time.monotonic()
+        if self.stage != stage or current < self.current:
+            self.stage = stage
+            self.first = self.current = current
+            self.since = now
+            self.remaining = None
+        elif current > self.current:
+            self.current = current
+            # Exclude model startup and never extrapolate across different stages.
+            if 3 <= current < total:
+                self.remaining = (now - self.since) * (total - current) / (current - self.first)
+            else:
+                self.remaining = None
+
+    def label(self):
+        text = f"Elapsed {duration(time.monotonic() - self.started)}"
+        if self.remaining is not None and self.remaining >= 1:
+            text += f" · Stage ~{duration(self.remaining)} left"
+        return text

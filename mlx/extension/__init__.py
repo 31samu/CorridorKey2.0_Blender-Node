@@ -14,13 +14,15 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy.types import AddonPreferences, CompositorNodeCustomGroup, Operator
 
 from . import mlx_backend as backend
-from . import setup_ui
+from . import analysis, setup_ui
 from .sequences import FOREGROUND_OUTPUTS, KEYED_FRAMES, SEQUENCE_NODES
 
 ADDON_ID = __package__
 NODE_ID = "CompositorNodeCorridorKeyMLX"
 NODE_LABEL = "CorridorKey2.0 (MLX)"
 JOBS = {}
+PENDING_DELETIONS = set()
+RUNNING_STATUS = "Waiting for analysis result."
 ANALYSIS_BUSY_MESSAGE = "Wait for analysis to finish."
 MORE_OUTPUTS = ("Matte", *FOREGROUND_OUTPUTS, "Edges")
 ALPHA_HINT = "Alpha Hint"
@@ -35,7 +37,7 @@ DEFAULT_HINT_CONFIDENCE = 0.8
 DEFAULT_DESPILL = 1.0
 GARBAGE_MASK = "Garbage Mask"
 PREVIEW_NODE = "Mask Preview"
-BAKE_PROGRESS = re.compile(rb"^Bake (\d+)/(\d+)$", re.MULTILINE)
+BAKE_PROGRESS = re.compile(rb"^Bake (\d+)/(\d+)\r?$", re.MULTILINE)
 
 
 def cache_root(prefs):
@@ -75,6 +77,8 @@ def publish_sequences(node, sequences, start_frame, frame_count):
         if previous and previous.users == 0:
             bpy.data.images.remove(previous)
     update_image_output(tree)
+    if node.custom_range:
+        add_range_playback(tree, start_frame, start_frame + frame_count - 1)
 
 
 def set_start_frame(node, _context):
@@ -116,15 +120,86 @@ def bake_cache_directory(tree):
     return job
 
 
+def detach_sequences(tree):
+    for name in SEQUENCE_NODES:
+        source = tree.nodes[name]
+        image = source.image
+        source.image = None
+        if image and image.users == 0:
+            bpy.data.images.remove(image)
+
+
+def delete_unused_cache(directory, report):
+    try:
+        # Sequencer strips and movie clips can reference frames without an Image user.
+        paths = bpy.data.file_path_map(key_types={"IMAGE", "SCENE", "MOVIECLIP"})
+        if any(
+            owner.users and path and Path(bpy.path.abspath(path, library=owner.library)).resolve().is_relative_to(directory)
+            for owner, files in paths.items() for path in files
+        ):
+            report({"WARNING"}, "Cache files were kept because this project still uses them.")
+        elif not analysis.contains_only_cache_files(directory):
+            report({"WARNING"}, "Cache kept because the folder contains unrecognized files.")
+        else:
+            shutil.rmtree(directory)
+    except OSError as error:
+        report({"WARNING"}, f"Could not delete the bake cache: {error}")
+
+
+def cleanup_deleted_nodes():
+    # free() runs before Blender removes the node's reference to its group.
+    # Resolve IDs again after the edit, including any intervening undo or paste.
+    if JOBS:
+        return 0.5
+    groups = {tree for tree in bpy.data.node_groups if tree.session_uid in PENDING_DELETIONS}
+    PENDING_DELETIONS.clear()
+    if not groups:
+        return
+    directories = set()
+    for tree, users in bpy.data.user_map(subset=groups).items():
+        if users or tree.use_fake_user or tree.asset_data or not tree.is_editable:
+            continue
+        try:
+            directory = bake_cache_directory(tree)
+            if directory is None:
+                continue
+            detach_sequences(tree)
+            directories.add(directory)
+        except (OSError, ValueError, KeyError, AttributeError, RuntimeError) as error:
+            print(f"CorridorKey kept the cache for {tree.name}: {error}")
+    for directory in directories:
+        delete_unused_cache(directory, lambda level, message: print(f"CorridorKey: {message}"))
+
+
 class CorridorKeyPreferences(AddonPreferences):
     bl_idname = ADDON_ID
 
     executable: StringProperty(name="MLX executable", subtype="FILE_PATH")
     model_root: StringProperty(name="FP16 model folder", subtype="DIR_PATH")
     cache_root: StringProperty(name="Cache folder", subtype="DIR_PATH")
+    discard_inputs: BoolProperty(
+        name="Delete Temporary Copies After Analysis",
+        description=(
+            "After a successful run, delete only temporary frames and hints created by CorridorKey. "
+            "Keep original videos, images and keyed results. Median cache savings were 14% in local tests. "
+            "Savings vary with footage and settings"
+        ),
+        default=False,
+    )
     delete_cache_on_clear: BoolProperty(
         name="Delete Cache Files on Clear Bake",
-        description="Permanently delete the discarded bake's files. Undo and other blend files may still refer to them",
+        description=(
+            "Clear Bake permanently removes 100% of this bake's remaining cache if unused in this project. "
+            "Original footage stays intact. Undo cannot restore files and other projects may need them"
+        ),
+        default=False,
+    )
+    delete_cache_on_node_delete: BoolProperty(
+        name="Delete Cache Files on Node Deletion",
+        description=(
+            "Deleting a baked node permanently removes 100% of its remaining cache if unused in this project. "
+            "Original footage stays intact. Undo cannot restore files and other projects may need them"
+        ),
         default=False,
     )
     show_advanced: BoolProperty(name="Advanced", default=False)
@@ -161,7 +236,14 @@ class CorridorKeyPreferences(AddonPreferences):
             layout.prop(self, "executable")
             layout.prop(self, "model_root")
             layout.prop(self, "cache_root")
+            layout.prop(self, "discard_inputs")
             layout.prop(self, "delete_cache_on_clear")
+            layout.prop(self, "delete_cache_on_node_delete")
+
+
+def seed_custom_range(node, context):
+    if node.custom_range and not node.is_property_set("start_frame"):
+        node.start_frame, node.bake_end = source_range(node, context.scene)
 
 
 class CorridorKeyNode(CompositorNodeCustomGroup):
@@ -179,7 +261,20 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         items=backend.PROFILE_ITEMS,
     )
     temporal: EnumProperty(name="Time Awareness", items=backend.TIME_AWARENESS_ITEMS, default="1")
+    # Preserve the stored range of older nodes. New nodes start in automatic mode.
+    custom_range: BoolProperty(default=True, update=seed_custom_range)
+    range_mode: EnumProperty(
+        name="Frame Range",
+        items=(
+            ("AUTO", "Automatic Range", "Follow the connected Image node, selected strip or scene", 0),
+            ("CUSTOM", "Custom Range", "Key only these frames and pass through the source outside the range", 1),
+        ),
+        get=lambda self: int(self.custom_range),
+        set=lambda self, value: setattr(self, "custom_range", bool(value)),
+        options={"SKIP_SAVE"},
+    )
     status: StringProperty()
+    last_job: StringProperty(options={"HIDDEN"}, subtype="DIR_PATH")
 
     def init(self, context):
         tree = bpy.data.node_groups.new("CorridorKey2.0", "CompositorNodeTree")
@@ -207,20 +302,28 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
             self.inputs[HINT_FRAMES].default_value = ALL_FRAMES if prefs.default_hint_frames == "ALL" else FIRST_FRAME
         self.outputs[ANALYSIS_SETTINGS].hide = True
+        self.custom_range = False
         self.width = 245
 
     def copy(self, source_node):
         self.node_tree = source_node.node_tree.copy()
+        if source_node.as_pointer() in JOBS:
+            sync_analysis_controls(self.node_tree)
+            self.status = ""
+            self.last_job = ""
 
-    def update(self):
-        # Inserting a node into an existing wire can bypass insert_link.
-        if self.is_property_set("start_frame") and self.is_property_set("bake_end"):
+    def free(self):
+        addon = bpy.context.preferences.addons.get(ADDON_ID)
+        if not addon or not addon.preferences.delete_cache_on_node_delete:
             return
-        scene = getattr(bpy.context, "scene", None)
-        # Blender validates the new link after calling update.
-        link = image_input_link(self, require_valid=False)
-        if scene and link is not None:
-            set_source_range(self, scene, link.from_node)
+        tree = self.node_tree
+        if not tree or self.id_data.is_evaluated or not self.id_data.is_editable:
+            return
+        source = tree.nodes.get(KEYED_FRAMES)
+        if source and source.image:
+            PENDING_DELETIONS.add(tree.session_uid)
+            if not bpy.app.timers.is_registered(cleanup_deleted_nodes):
+                bpy.app.timers.register(cleanup_deleted_nodes)
 
     def draw_buttons(self, context, layout):
         job = JOBS.get(self.as_pointer())
@@ -232,28 +335,55 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             field = fields.split(factor=0.52, align=True)
             field.label(text=label)
             field.prop(self, property_name, text="")
-        fields.prop(self, "start_frame")
-        fields.prop(self, "bake_end")
+        if baked:
+            source = self.node_tree.nodes[KEYED_FRAMES]
+            first, count = source.frame_start, source.frame_duration
+            fields.label(text=f"Frames {first} – {first + count - 1}")
+        elif job:
+            fields.label(text=f"Frames {job.start_frame} – {job.start_frame + job.frame_count - 1}")
+        else:
+            first, last = analysis_range(self, context.scene)
+            fields.row(align=True).prop(self, "range_mode", expand=True)
+            if self.custom_range:
+                fields.prop(self, "start_frame")
+                fields.prop(self, "bake_end")
         if job:
             layout.operator("node.corridorkey_mlx_cancel", text="Cancel").node_name = self.name
             if job.progress is None:
                 layout.label(text=job.message)
             else:
                 layout.progress(factor=job.progress, type="BAR", text=job.message)
+            layout.label(text=job.timing.label())
         elif baked:
-            layout.operator("node.corridorkey_mlx_clear_bake", text="Clear Bake").node_name = self.name
-            if self.status:
-                layout.label(text=self.status)
+            row = layout.row(align=True)
+            row.operator("node.corridorkey_mlx_clear_bake", text="Clear Bake").node_name = self.name
+            image = self.node_tree.nodes[KEYED_FRAMES].image
+            path = Path(bpy.path.abspath(image.filepath, library=image.library))
+            draw_cache_folder(row, path.parent.parent.parent)
+            if self.temporal == "4" and backend.stage1_window(self.temporal, count) == 1:
+                layout.label(text="Used Single Frame")
         else:
             busy = bool(JOBS) and linked
+            label = ANALYSIS_BUSY_MESSAGE if busy else "Analyze"
+            if linked and not busy and last >= first:
+                prefs = context.preferences.addons[ADDON_ID].preferences
+                size = estimate_cache(self, context.scene, prefs, last - first + 1)
+                label += f"  ~{analysis.size_label(size)}"
             row = layout.row()
             row.enabled = linked and not busy
             row.operator(
                 "node.corridorkey_mlx_analyze",
-                text=ANALYSIS_BUSY_MESSAGE if busy else "Analyze",
+                text=label,
             ).node_name = self.name
             if self.status and not busy:
                 layout.label(text=self.status)
+            if self.last_job and not busy:
+                draw_cache_folder(layout, Path(bpy.path.abspath(self.last_job)))
+
+
+def draw_cache_folder(layout, directory):
+    if re.fullmatch(r"[0-9a-f]{32}", directory.name):
+        layout.operator("wm.path_open", text="Cache Folder", icon="FILE_FOLDER").filepath = str(directory)
 
 
 def add_processing_sockets(tree):
@@ -418,6 +548,57 @@ def add_mask_preview(tree):
     links.new(original.outputs["Alpha"], preview.inputs["Alpha"])
 
 
+def add_range_playback(tree, first, last):
+    """Use compositor time so scrubbing and background rendering need no Python callback."""
+    def add(node_type):
+        node = tree.nodes.new(node_type)
+        node["corridorkey_range"] = True
+        return node
+
+    links = tree.links
+    group_input = next((n for n in tree.nodes if n.type == "GROUP_INPUT"), None)
+    output = next((n for n in tree.nodes if n.type == "GROUP_OUTPUT" and n.is_active_output), None)
+    if not group_input or not output or not group_input.outputs.get("Image"):
+        return
+    if not all(output.inputs.get(name) and output.inputs[name].is_linked for name in ("Image", *MORE_OUTPUTS)):
+        return
+    source = group_input.outputs["Image"]
+    frame = add("CompositorNodeSceneTime").outputs["Frame"]
+    inside = add("FunctionNodeBooleanMath")
+    inside.operation = "AND"
+    for index, (operation, limit) in enumerate((("GREATER_EQUAL", first), ("LESS_EQUAL", last))):
+        compare = add("FunctionNodeCompare")
+        compare.operation = operation
+        links.new(frame, compare.inputs["A"])
+        compare.inputs["B"].default_value = limit
+        links.new(compare.outputs[0], inside.inputs[index])
+
+    original = add("CompositorNodeSeparateColor")
+    links.new(source, original.inputs["Image"])
+    for name in ("Image", *MORE_OUTPUTS):
+        target = output.inputs[name]
+        keyed = target.links[0].from_socket
+        switch = add("GeometryNodeSwitch")
+        switch.input_type = "FLOAT" if name in {"Matte", "Edges"} else "RGBA"
+        links.new(inside.outputs[0], switch.inputs["Switch"])
+        links.new(keyed, switch.inputs["True"])
+        if name == "Edges":
+            switch.inputs["False"].default_value = 0.0
+        else:
+            links.new(original.outputs["Alpha"] if name == "Matte" else source, switch.inputs["False"])
+        links.new(switch.outputs[0], target)
+
+
+def remove_range_playback(tree):
+    for node in list(tree.nodes):
+        if not node.get("corridorkey_range"):
+            continue
+        if node.bl_idname == "GeometryNodeSwitch":
+            for link in list(node.outputs[0].links):
+                tree.links.new(node.inputs["True"].links[0].from_socket, link.to_socket)
+        tree.nodes.remove(node)
+
+
 def update_image_output(tree):
     keyed = tree.nodes[KEYED_FRAMES]
     output = next(node for node in tree.nodes if node.type == "GROUP_OUTPUT" and node.is_active_output)
@@ -428,14 +609,14 @@ def update_image_output(tree):
     sync_analysis_controls(tree)
 
 
-def sync_analysis_controls(tree):
+def sync_analysis_controls(tree, *, running=False):
     output = next(node for node in tree.nodes if node.type == "GROUP_OUTPUT" and node.is_active_output)
     target = output.inputs.get(ANALYSIS_SETTINGS)
     if target is None:
         return
     # Blender dims unused group inputs. The private settings link controls
     # editability while preserving the values and the dropdown's menu definition.
-    if tree.nodes[KEYED_FRAMES].image is not None:
+    if running or tree.nodes[KEYED_FRAMES].image is not None:
         if target.is_linked:
             tree.links.remove(target.links[0])
         return
@@ -449,11 +630,11 @@ def sync_analysis_controls(tree):
         tree.links.new(settings.outputs[0], target)
 
 
-def image_input_link(node, require_valid=True, socket_name="Image"):
+def image_input_link(node, socket_name="Image"):
     socket = node.inputs.get(socket_name)
     if socket is not None:
         return next(
-            (link for link in socket.links if not link.is_muted and (link.is_valid or not require_valid)),
+            (link for link in socket.links if not link.is_muted and link.is_valid),
             None,
         )
     return None
@@ -479,7 +660,11 @@ def strip_compositor(scene, tree):
     return None, None
 
 
-def set_source_range(node, scene, source):
+def source_range(node, scene):
+    link = image_input_link(node)
+    if not link:
+        return scene.frame_start, scene.frame_end
+    source = link.from_node
     strip, _ = strip_compositor(scene, node.id_data)
     if strip:
         first, last = int(strip.frame_final_start), int(strip.frame_final_end) - 1
@@ -493,20 +678,77 @@ def set_source_range(node, scene, source):
             source = link.from_node
         if source.bl_idname == "CompositorNodeImage" and source.image:
             first = source.frame_start
-            if source.image.source == "MOVIE":
-                duration = source.image.frame_duration
-            elif source.image.source == "SEQUENCE":
+            if source.image.source in {"MOVIE", "SEQUENCE"}:
                 duration = source.frame_duration
             else:
                 duration = 1
             last = first + max(duration, 1) - 1
         else:
             first, last = scene.frame_start, scene.frame_end
-    # Keep any explicit range already entered on the node.
-    if not node.is_property_set("start_frame"):
-        node.start_frame = first
-    if not node.is_property_set("bake_end"):
-        node.bake_end = max(node.start_frame, last)
+    return first, last
+
+
+def analysis_range(node, scene):
+    if node.custom_range:
+        return node.start_frame, node.bake_end
+    return source_range(node, scene)
+
+
+def estimate_cache(node, scene, prefs, count):
+    strip, _ = strip_compositor(scene, node.id_data)
+    native = (0, 0)
+    if strip:
+        elements = getattr(strip, "elements", ())
+        if elements and elements[0].orig_width and elements[0].orig_height:
+            native = elements[0].orig_width, elements[0].orig_height
+        else:
+            native = scene.render.resolution_x, scene.render.resolution_y
+    hints = 0
+    if image_input_link(node, socket_name=ALPHA_HINT) and node.inputs[HINT_CONFIDENCE].default_value > 0:
+        hints = count if node.inputs[HINT_FRAMES].default_value == ALL_FRAMES else 1
+    width, height = backend.bake_size(node.profile)
+    return analysis.cache_estimate(count, width, height, hints, native_pixels=native[0] * native[1])
+
+
+def analysis_inputs(node, scene, config):
+    """Snapshot connections and media, excluding the live garbage mask."""
+    settings = (node.temporal, node.profile, node.screen)
+    values = tuple(node.inputs[key].default_value for key in (DESPILL_STRENGTH, HINT_CONFIDENCE, HINT_FRAMES))
+    links = []
+    visited = set()
+    pending = [node.inputs["Image"], node.inputs[ALPHA_HINT]]
+    while pending:
+        socket = pending.pop()
+        for link in socket.links:
+            if link.is_muted or not link.is_valid:
+                continue
+            source = link.from_node
+            links.append((socket.as_pointer(), link.from_socket.as_pointer()))
+            if source in visited or source == node:
+                continue
+            visited.add(source)
+            links.append(source.mute)
+            if source.bl_idname == "CompositorNodeImage":
+                image = source.image
+                links.append((image.session_uid, image.filepath) if image else None)
+                links.append((source.frame_start, source.frame_duration, source.frame_offset, source.use_cyclic))
+            elif source.bl_idname == "CompositorNodeMovieClip":
+                clip = source.clip
+                links.append((clip.session_uid, clip.filepath) if clip else None)
+            pending.extend(source.inputs)
+    if config["context"] == "strip":
+        strip = scene.sequence_editor.strips.get(config["strip"]) if scene.sequence_editor else None
+        if strip:
+            links.append((strip.as_pointer(), getattr(strip, "filepath", ""), strip.frame_start,
+                          strip.frame_final_start, strip.frame_final_end))
+            if strip.type == "IMAGE":
+                links.append((strip.directory, tuple(item.filename for item in strip.elements)))
+        else:
+            links.append(None)
+    # Changing the active strip in the UI alone does not change this job.
+    if node.custom_range or config["context"] != "strip":
+        links.append(analysis_range(node, scene))
+    return settings, values, links
 
 
 def bake_config(context, node, destination, bake_size):
@@ -518,19 +760,18 @@ def bake_config(context, node, destination, bake_size):
     link = image_input_link(node)
     if link is None:
         raise ValueError("Connect the Image input before analyzing.")
-    set_source_range(node, scene, link.from_node)
-    last = node.bake_end
-    if last < node.start_frame:
+    first, last = analysis_range(node, scene)
+    if last < first:
         raise ValueError("End Frame must be at or after Start Frame.")
     width, height = bake_size
     config = {
-        "scene": scene.name, "node": node.name, "first": node.start_frame,
+        "scene": scene.name, "node": node.name, "first": first,
         "last": last, "width": width, "height": height,
         "destination": str(destination / "baked-input"),
         "source_node": link.from_node.name,
         "source_socket": link.from_socket.identifier,
         "despill_strength": analysis_setting(node, DESPILL_STRENGTH),
-        "stage1_window": backend.stage1_window(node.temporal, last - node.start_frame + 1),
+        "stage1_window": backend.stage1_window(node.temporal, last - first + 1),
     }
     hint = image_input_link(node, socket_name=ALPHA_HINT)
     confidence = analysis_setting(node, HINT_CONFIDENCE) if hint else 0.0
@@ -547,7 +788,7 @@ def bake_config(context, node, destination, bake_size):
     if strip:
         if strip not in scene.sequence_editor.strips[:]:
             raise ValueError("Linked baking is available on top-level strips.")
-        if not strip.frame_final_start <= node.start_frame <= last < strip.frame_final_end:
+        if not strip.frame_final_start <= first <= last < strip.frame_final_end:
             raise ValueError("Set Start and End Frame inside the selected strip.")
         return dict(config, context="strip", strip=strip.name, effect=modifier.name)
     for index, effect in enumerate(scene.compositor_effects):
@@ -571,6 +812,14 @@ class CorridorKeyAnalyze(Operator):
 
     node_name: StringProperty()
 
+    @classmethod
+    def description(cls, context, properties):
+        node = get_node(context, properties.node_name)
+        if node and image_is_linked(node):
+            first, last = analysis_range(node, context.scene)
+            return f"Analyze frames {first}–{last} and bake the keyed result"
+        return cls.bl_description
+
     def execute(self, context):
         if JOBS:
             self.report({"WARNING"}, ANALYSIS_BUSY_MESSAGE)
@@ -587,7 +836,8 @@ class CorridorKeyAnalyze(Operator):
 
         prefs = context.preferences.addons[ADDON_ID].preferences
         self.process = None
-        self.snapshot = None
+        self.destination = None
+        self.timing = analysis.Timing()
         try:
             executable, model_root = setup_ui.analysis_paths(prefs)
             destination = cache_root(prefs) / uuid.uuid4().hex
@@ -603,6 +853,15 @@ class CorridorKeyAnalyze(Operator):
             destination.mkdir(parents=True)
             self.destination = destination
             self.log = destination / "analysis.log"
+            self.log.touch()
+            node.last_job = str(destination)
+            self.scene = context.scene
+            self.config = config
+            self.inputs_at_start = analysis_inputs(node, self.scene, config)
+            self.discard_inputs = prefs.discard_inputs
+            estimate = estimate_cache(node, self.scene, prefs, config["last"] - config["first"] + 1)
+            if estimate > shutil.disk_usage(destination).free:
+                self.report({"WARNING"}, "Cache estimate exceeds free space. Compression may reduce actual usage.")
             self.baking = True
             self.progress = None
             self.message = "1/3 · Saving bake project…"
@@ -621,7 +880,10 @@ class CorridorKeyAnalyze(Operator):
                 "--python", str(Path(__file__).with_name("bake_input.py")), "--", str(config_path),
             ])
         except (OSError, RuntimeError, ValueError) as error:
-            self.remove_snapshot()
+            if self.destination:
+                node.status = "Could not start. Open the log."
+                analysis.cleanup(self.destination, incomplete=True, discard_inputs=True, report=self.report)
+                self.record_error(error)
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
 
@@ -629,12 +891,12 @@ class CorridorKeyAnalyze(Operator):
         self.node_pointer = node.as_pointer()
         self.start_frame = config["first"]
         self.frame_count = config["last"] - config["first"] + 1
-        self.short_temporal_bake = node.temporal == "4" and config["stage1_window"] == 1
         self.area = context.area
         self.window_manager = context.window_manager
         self.cancelled = False
         JOBS[self.node_pointer] = self
-        node.status = "Waiting for analysis result."
+        node.status = RUNNING_STATUS
+        sync_analysis_controls(node.node_tree, running=True)
         self.timer = self.window_manager.event_timer_add(0.25, window=context.window)
         self.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
@@ -646,12 +908,18 @@ class CorridorKeyAnalyze(Operator):
                 cwd=self.destination,
             )
 
+    def record_error(self, error):
+        try:
+            with self.log.open("a", encoding="utf-8") as log:
+                print(error, file=log)
+        except OSError:
+            pass
+
     def remove_snapshot(self):
-        if self.snapshot:
-            try:
-                self.snapshot.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            self.snapshot.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def request_cancel(self):
         self.cancelled = True
@@ -671,9 +939,11 @@ class CorridorKeyAnalyze(Operator):
             self.baking = False
             self.progress = None
             self.message = "2/3 · Loading model…"
+            self.timing.observe("loading", 0, 0)
             try:
                 self.launch(self.analysis_command)
             except OSError as error:
+                self.record_error(error)
                 self.report({"ERROR"}, str(error))
                 return self.finish(launch_failed=True)
             try:
@@ -685,9 +955,7 @@ class CorridorKeyAnalyze(Operator):
 
     def read_progress(self):
         try:
-            with self.log.open("rb") as log:
-                log.seek(max(0, log.seek(0, os.SEEK_END) - 16384))
-                data = log.read()
+            data = analysis.log_tail(self.log)
             if self.baking:
                 matches = BAKE_PROGRESS.findall(data)
                 progress = (1, "Baking input", *map(int, matches[-1])) if matches else None
@@ -695,6 +963,7 @@ class CorridorKeyAnalyze(Operator):
                 progress = backend.read_progress(data)
             if progress is not None:
                 step, label, current, total = progress
+                self.timing.observe(step, current, total)
                 self.progress = min(current / max(total, 1), 1.0)
                 self.message = f"{step}/3 · {label} {current}/{total}"
             self.area.tag_redraw()
@@ -704,39 +973,59 @@ class CorridorKeyAnalyze(Operator):
     def finish(self, launch_failed=False):
         self.window_manager.event_timer_remove(self.timer)
         JOBS.pop(self.node_pointer, None)
-        self.remove_snapshot()
+        incomplete = True
         try:
             if self.cancelled:
                 self.node.status = "Analysis cancelled."
                 return {"CANCELLED"}
             if launch_failed or self.process.returncode:
-                self.node.status = "Bake failed. See analysis.log." if self.baking else "Analysis failed. See analysis.log."
-                self.report({"ERROR"}, f"CorridorKey failed. See {self.log}")
+                self.node.status = analysis.failure_message(self.log, self.baking)
+                self.report({"ERROR"}, f"{self.node.status} See {self.log}")
                 return {"CANCELLED"}
 
+            if self.inputs_at_start != analysis_inputs(self.node, self.scene, self.config):
+                incomplete = False
+                self.node.status = "Input changed. Analyze again."
+                self.report({"WARNING"}, f"Inputs changed during analysis. Results kept in {self.destination}")
+                return {"CANCELLED"}
             publish_sequences(self.node, self.sequences, self.start_frame, self.frame_count)
-            self.node.status = f"{self.frame_count} frames analysed"
-            if self.short_temporal_bake:
-                self.node.status += " · Single Frame"
+            incomplete = False
+            self.node.status = ""
             return {"FINISHED"}
-        except (OSError, RuntimeError, ValueError) as error:
-            self.node.status = "Could not load the result."
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self.record_error(error)
+            self.node.status = "Load failed. Open the log."
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         except ReferenceError:
             return {"CANCELLED"}
         finally:
+            # Keep all results if Blender attached any of them before a load error.
+            if incomplete and not self.cancelled and not self.process.returncode:
+                incomplete = not any(
+                    image.users and image.filepath and image_path(image).is_relative_to(self.destination)
+                    for image in bpy.data.images
+                )
+            analysis.cleanup(self.destination, incomplete=incomplete, discard_inputs=self.discard_inputs,
+                             report=self.report)
             try:
+                sync_analysis_controls(self.node.node_tree)
                 self.area.tag_redraw()
             except ReferenceError:
                 pass
 
     def cancel(self, context):
         self.request_cancel()
-        self.remove_snapshot()
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.report({"WARNING"}, f"Worker still stopping. Check {self.destination} for leftover files.")
         self.window_manager.event_timer_remove(self.timer)
         JOBS.pop(self.node_pointer, None)
+        if self.process.poll() is not None:
+            analysis.cleanup(self.destination, incomplete=True, discard_inputs=True, report=self.report)
         try:
+            sync_analysis_controls(self.node.node_tree)
             self.node.status = "Analysis cancelled."
         except ReferenceError:
             pass
@@ -784,25 +1073,13 @@ class CorridorKeyClearBake(Operator):
             if directory is None:
                 self.report({"WARNING"}, "CorridorKey could not identify this bake's cache. Files were kept.")
 
-        for name in SEQUENCE_NODES:
-            source = tree.nodes[name]
-            image = source.image
-            source.image = None
-            if image and image.users == 0:
-                bpy.data.images.remove(image)
+        remove_range_playback(tree)
+        detach_sequences(tree)
         update_image_output(tree)
         node.status = ""
+        node.last_job = ""
         if directory is not None:
-            try:
-                if any(
-                    image.users and image.filepath and image_path(image).is_relative_to(directory)
-                    for image in bpy.data.images
-                ):
-                    self.report({"WARNING"}, "Cache files were kept because this project still uses them.")
-                else:
-                    shutil.rmtree(directory)
-            except OSError as error:
-                self.report({"WARNING"}, f"Could not delete the bake cache: {error}")
+            delete_unused_cache(directory, self.report)
         return {"FINISHED"}
 
 
@@ -818,17 +1095,43 @@ CLASSES = (
 )
 
 
+@bpy.app.handlers.persistent
+def restore_node_state(_filepath):
+    PENDING_DELETIONS.clear()
+    # A project saved mid-run includes the disabled settings link, but no worker.
+    for tree in bpy.data.node_groups:
+        if tree.bl_idname != "CompositorNodeTree" or not tree.is_editable:
+            continue
+        for node in tree.nodes:
+            if node.bl_idname != NODE_ID or not node.node_tree or not node.node_tree.is_editable:
+                continue
+            if node.status == RUNNING_STATUS:
+                sync_analysis_controls(node.node_tree)
+                node.status = "Analysis interrupted. Run again."
+            # Existing explicit custom bakes already have all the required frames.
+            if node.custom_range and node.is_property_set("custom_range"):
+                group = node.node_tree
+                keyed = group.nodes.get(KEYED_FRAMES)
+                if keyed and keyed.image and not any(n.get("corridorkey_range") for n in group.nodes):
+                    add_range_playback(group, keyed.frame_start, keyed.frame_start + keyed.frame_duration - 1)
+
+
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.NODE_MT_category_compositor_keying.append(draw_keying_menu)
+    bpy.app.handlers.load_post.append(restore_node_state)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(cleanup_deleted_nodes):
+        bpy.app.timers.unregister(cleanup_deleted_nodes)
+    PENDING_DELETIONS.clear()
     if setup_ui.active_setup is not None:
         setup_ui.active_setup.cancel(None)
     for job in tuple(JOBS.values()):
         job.cancel(None)
+    bpy.app.handlers.load_post.remove(restore_node_state)
     bpy.types.NODE_MT_category_compositor_keying.remove(draw_keying_menu)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

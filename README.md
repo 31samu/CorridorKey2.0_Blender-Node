@@ -5,13 +5,20 @@
   
 This is a blender add-on integration of CorridorKEy2.0 by Niko Pueringer [↗](https://github.com/nikopueringer/CorridorKey2.0) and includes Peter Teravskis' MLX port [↗](https://github.com/peterteravskis/corridorkey-v2-mlx) in that version of the extension. It is not affiliated with them.
 
-The universal PyTorch edition [↗](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Apple Silicon takes a substantial performance hit and Windows still needs testing.\
-**[-> Download PyTorch Universal](pytorch/corridorkey_mps_compositor-0.5.8.zip?raw=true)**
+The universal PyTorch edition [↗](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Windows still needs testing.\
+**[-> Download PyTorch Universal](pytorch/corridorkey_mps_compositor-0.6.1.zip?raw=true)**
 
-While much more performant for Apple Silicon, feature-wise this implementation is very limited.\
+While much more performant for Apple Silicon, feature-wise this implementation [↗](mlx/README.md) is very limited.\
 **[-> Download MLX for Apple Silicon](mlx/corridorkey_mlx_compositor-0.4.3.zip?raw=true)**
 
-Performance measurements [↗](performance.md) record local timings and memory use.
+### Performance
+
+[Blender 5.3 benchmark](performance.md) · M1 Pro, 16 GB · 16 frames at 720p · Single Frame
+
+| Edition | Analyze | Per frame | Peak backend memory |
+| --- | ---: | ---: | ---: |
+| MLX 0.4.3 | 29.81 s | 1.86 s | 3.94 GiB |
+| PyTorch MPS 0.6.0 · Larger Batches | 73.38 s | 4.59 s | 5.58 GiB |
 
 ### specifics
 

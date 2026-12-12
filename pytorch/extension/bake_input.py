@@ -123,6 +123,8 @@ def bake(config):
         scene.camera = camera
 
     render.use_compositing = True
+    render.use_border = False
+    render.use_crop_to_border = False
     if context != "strip":
         render.resolution_x = config["width"]
         render.resolution_y = config["height"]

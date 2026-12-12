@@ -4,7 +4,15 @@ To build a test ZIP from source, run `blender --command extension build --source
 
 1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.3.zip?raw=true).
 2. Enable **Allow Online Access** in Blender. Under **Preferences → Add-ons → CorridorKey MLX Node → Models**, click **Set Up Runtime & 720p Model**. Automatic setup requires macOS 26 or later. It downloads about 2.8 GB for the runtime and 720p Single Frame model. To install both Single Frame models in one pass, check **Also download the 1536 × 1024 model** in the setup dialog. The combined download is about 4.1 GB.
-3. In the scene compositor or a Sequencer strip’s Compositor modifier, choose **Add → Keying → CorridorKey2.0 (MLX)**. Connect the footage to **Image**, choose a model resolution and frame range, then click **Analyze**. The frame range fills from the strip, the linked Image node, or the scene. The bake fits the source into the selected canvas without stretching it.
+3. In the scene compositor or a Sequencer strip’s Compositor modifier, choose **Add → Keying → CorridorKey2.0 (MLX)**. Connect the footage to **Image**, choose a model resolution and frame range, then click **Analyze**. The bake fits the source into the selected canvas without stretching it.
+
+### Frame range and progress
+
+**Automatic Range** follows the selected strip’s trimmed range or the connected Image node’s **Start Frame** and **Frames**, including through reroutes. Stills use one frame. Other connections use the scene range. Hover over **Analyze** to check the frame numbers. If a movie shows one frame, check **Frames** on its Image node.
+
+**Custom Range** starts with the detected range and remembers your edits when you switch modes. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero. Reopen projects with existing custom bakes to use the saved frames without analyzing again.
+
+**Analyze** ignores render borders. The node shows elapsed time and estimates the time left in the current stage once enough progress samples arrive. If you reconnect the footage or change tracked inputs during analysis, the node warns you and leaves the completed files in **Cache Folder**. Run **Analyze** again for the new inputs.
 
 ### Hints, masks, and outputs
 
@@ -28,8 +36,12 @@ Use **Node Defaults** in the add-on preferences to set the starting screen, work
 
 Setup stores the runtime and models in Blender’s per-extension user folder. Analysis runs locally. To use an existing backend, set the MLX executable and model folder under **Advanced**. Clear both fields to use the managed setup.
 
-**Cache folder** under **Advanced** overrides the default `corridorkey-cache` next to the blend file. Unsaved projects use the extension’s local analysis cache. The node reads the cache during playback and render, so keep it with the project. **Clear Bake** keeps the files by default. **Delete Cache Files on Clear Bake** under **Advanced** also removes them. Undo cannot recover deleted files, and other blend files may still use them.
+**Cache folder** under **Advanced** overrides the default `corridorkey-cache` next to the blend file. Unsaved projects use the extension’s local analysis cache. The node reads the cache during playback and render, so keep it with the project. **Clear Bake** keeps the files by default.
 
-If setup fails, check the `setup-*.log` path reported in Blender. For bake or inference failures, check `analysis.log` inside the job’s cache folder.
+In **Advanced**, **Delete Cache Files on Clear Bake** and **Delete Cache Files on Node Deletion** are independent and off by default. Each removes the remaining cache for that bake unless this project still uses it or the folder contains unrecognized files. Undo cannot restore deleted files. Leave these options off if other projects need the same bake.
+
+The estimate in MB or GB on **Analyze** counts uncompressed input, hint and output frames. Scene bakes use the model resolution. Strip bakes also account for native strip dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
+
+Enable **Delete Temporary Copies After Analysis** under **Advanced** to remove CorridorKey’s temporary frames and hints once analysis succeeds. Your original videos, images and keyed outputs stay intact. Failed and cancelled jobs discard temporary frames and partial results, keeping the log and job settings. After analysis, **Cache Folder** appears beside **Clear Bake**. If analysis fails, open **Cache Folder** below the status message to find `analysis.log`. After a setup failure, use **Open Failed Setup Log** in the add-on preferences.
 
 ![Download dialog](../images/download.webp)

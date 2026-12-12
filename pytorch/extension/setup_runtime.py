@@ -17,9 +17,9 @@ PYTHON_URL = (
 )
 PYTHON_HASH = "e956e60bc9465d577ef8062059aa05cd3a2665b4b8678a2ed24e432368330b8f"
 PYTHON_SIZE = 25_371_130
-BACKEND_REVISION = "ccb897c703eb272212323f3d45683d577bfb2e84"
-BACKEND_URL = f"https://codeload.github.com/jslinker/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "c946a92e9983b86c5467fdecc2490b59c7d2cd6be77264601fcda16941392fe5"
+BACKEND_REVISION = "07d531d60252c963fa7c3a42c03ccfb7dd5b9da6"
+BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
+BACKEND_HASH = "24b5a7ad95da884aa46d43268728cac585ef1ac3527297f836513e5e50196968"
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (
@@ -31,11 +31,23 @@ MODEL_FILES = (
 )
 
 
+def backend_path(root):
+    return root / f"backend-{BACKEND_REVISION}"
+
+
 def installed_paths(root):
-    python, checkout, ffmpeg = root / "venv/bin/python", root / "backend", root / "ffmpeg"
+    # An empty ready file is the original 0.5 layout. Keep it usable until
+    # the new checkout passes verification and the marker is replaced.
+    ready = root / "ready"
+    if not ready.is_file():
+        return None
+    revision = ready.read_text().strip()
+    if revision and (len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision)):
+        return None
+    checkout = root / (f"backend-{revision}" if revision else "backend")
+    python, ffmpeg = root / "venv/bin/python", root / "ffmpeg"
     if (
-        (root / "ready").is_file()
-        and os.access(python, os.X_OK)
+        os.access(python, os.X_OK)
         and os.access(ffmpeg, os.X_OK)
         and (checkout / "infer.py").is_file()
         and all((checkout / name).is_file() for name in MODEL_FILES)
@@ -97,23 +109,75 @@ def unpack(archive, destination, relative_root):
 
 
 def install(root):
-    if installed_paths(root):
+    previous = installed_paths(root)
+    checkout = backend_path(root)
+    if previous and previous[1] == checkout:
         return
-    ready = root / "ready"
-    ready.unlink(missing_ok=True)
-    print("SETUP 1 Downloading Python and the MPS backend", flush=True)
-    python = root / "python/bin/python3.12"
-    checkout = root / "backend"
-    for url, digest, folder, relative_root, required_file, size in (
-        (PYTHON_URL, PYTHON_HASH, python.parents[1], "python", python, PYTHON_SIZE),
-        (BACKEND_URL, BACKEND_HASH, checkout, f"CorridorKey2.0-{BACKEND_REVISION}", checkout / "infer.py", None),
-    ):
-        if not required_file.is_file():
-            archive = root / f"{folder.name}.tar.gz"
-            fetch(url, archive, digest, size)
-            unpack(archive, folder, relative_root)
-            archive.unlink(missing_ok=True)
+    print("SETUP 1 Downloading the MPS backend", flush=True)
+    # Keep model storage stable across upgrades, including pre-0.6 installs.
+    models = root / "backend"
+    if not models.exists():
+        models = root / "models"
+    if not checkout.exists():
+        archive = root / f"{checkout.name}.tar.gz"
+        fetch(BACKEND_URL, archive, BACKEND_HASH)
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            staged = Path(temporary) / "backend"
+            unpack(archive, staged, f"CorridorKey2.0-{BACKEND_REVISION}")
+            for name in ("weights", "vfms"):
+                (models / name).mkdir(parents=True, exist_ok=True)
+                # Only remove empty placeholder trees in the verified archive.
+                shutil.rmtree(staged / name)
+                (staged / name).symlink_to(os.path.relpath(models / name, checkout), target_is_directory=True)
+            if previous:
+                native = Path("corridorkey/native")
+                old = previous[1] / native
+                new = staged / native
+                if ((old / "build/mps_attention.so").is_file()
+                        and (old / "mps_attention.mm").is_file()
+                        and (old / "mps_attention.mm").read_bytes() == (new / "mps_attention.mm").read_bytes()):
+                    shutil.copytree(old / "build", new / "build")
+            staged.rename(checkout)
+        archive.unlink(missing_ok=True)
 
+    if previous:
+        env_python, _, ffmpeg = previous
+        print("SETUP 2 Reusing PyTorch and FFmpeg", flush=True)
+    else:
+        env_python, ffmpeg = install_dependencies(root, checkout)
+
+    if all((checkout / name).is_file() for name in MODEL_FILES):
+        print("SETUP 3 Reusing installed model files", flush=True)
+    else:
+        print("SETUP 3 Downloading CorridorKey and foundation models", flush=True)
+        subprocess.run([
+            env_python, "-E", "-s", "-u", checkout / "scripts/download_weights.py",
+            "--package_root", models, "--corridorkey_revision", MODEL_REVISION,
+        ], check=True, cwd=checkout, env={**os.environ, "HF_HOME": str(root / "hf"), "HF_HUB_OFFLINE": "0"})
+
+    print("SETUP 4 Verifying the MPS runtime", flush=True)
+    subprocess.run([ffmpeg, "-version"], check=True)
+    subprocess.run([env_python, "-E", "-s", checkout / "infer.py", "--help"], check=True, cwd=checkout)
+    subprocess.run([
+        env_python, "-E", "-s", "-c",
+        "from corridorkey.runtime import RuntimePaths; RuntimePaths.from_package('.').validate()",
+    ], check=True, cwd=checkout)
+    if not all((checkout / name).is_file() for name in MODEL_FILES):
+        raise RuntimeError("Missing model files. Run Set Up CorridorKey again.")
+    pending = root / "ready.tmp"
+    pending.write_text(BACKEND_REVISION)
+    pending.replace(root / "ready")
+    shutil.rmtree(root / "pip-cache", ignore_errors=True)
+
+
+def install_dependencies(root, checkout):
+    python = root / "python/bin/python3.12"
+    if not python.is_file():
+        print("SETUP 1 Downloading Python", flush=True)
+        archive = root / "python.tar.gz"
+        fetch(PYTHON_URL, archive, PYTHON_HASH, PYTHON_SIZE)
+        unpack(archive, root / "python", "python")
+        archive.unlink(missing_ok=True)
     print("SETUP 2 Installing PyTorch and FFmpeg", flush=True)
     environment = root / "venv"
     env_python = environment / "bin/python"
@@ -145,21 +209,7 @@ def install(root):
         "x = torch.ones((16, 16), device='mps', dtype=torch.bfloat16); x @ x; torch.mps.synchronize()",
     ], check=True)
 
-    print("SETUP 3 Downloading CorridorKey and foundation models", flush=True)
-    subprocess.run([
-        env_python, "-E", "-s", "-u", checkout / "scripts/download_weights.py",
-        "--corridorkey_revision", MODEL_REVISION,
-    ], check=True, cwd=checkout, env={**os.environ, "HF_HOME": str(root / "hf"), "HF_HUB_OFFLINE": "0"})
-
-    print("SETUP 4 Verifying the MPS runtime", flush=True)
-    subprocess.run([ffmpeg, "-version"], check=True)
-    subprocess.run([env_python, "-E", "-s", checkout / "infer.py", "--help"], check=True, cwd=checkout)
-    subprocess.run([
-        env_python, "-E", "-s", "-c",
-        "from corridorkey.runtime import RuntimePaths; RuntimePaths.from_package('.').validate()",
-    ], check=True, cwd=checkout)
-    ready.touch()
-    shutil.rmtree(root / "pip-cache", ignore_errors=True)
+    return env_python, ffmpeg
 
 
 def build_native_attention(root):

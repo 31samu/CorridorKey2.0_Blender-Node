@@ -17,6 +17,7 @@ from .setup_runtime import MODEL_FILES, MODEL_GROUPS, MODEL_LABELS, bytes_on_dis
 ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/cdelta/CorridorKey-v2-MLX-fp16/blob/main/LICENSE"
 active_setup = None
+failed_log = None
 
 
 def setup_available():
@@ -147,6 +148,7 @@ class CorridorKeySetup(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
+        global failed_log
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
         result = self.process.poll()
@@ -154,6 +156,7 @@ class CorridorKeySetup(bpy.types.Operator):
             self.read_progress()
             return {"PASS_THROUGH"}
         self.finish()
+        failed_log = None
         if self.cancelled:
             self.report({"INFO"}, "Setup cancelled. Run it again to resume model downloads.")
             return {"CANCELLED"}
@@ -166,6 +169,7 @@ class CorridorKeySetup(bpy.types.Operator):
             ready = model_ready(self.model_root, self.model_group)
             message = f"{MODEL_LABELS[self.model_group]} is ready."
         if result != 0 or not ready:
+            failed_log = self.log
             self.report({"ERROR"}, f"CorridorKey setup failed. See {self.log}")
             return {"CANCELLED"}
         self.report({"INFO"}, message)
@@ -256,6 +260,8 @@ def draw_model_cell(row, models, group, enabled=True):
 
 
 def draw_setup(layout, prefs):
+    if failed_log and active_setup is None:
+        layout.operator("wm.path_open", text="Open Failed Setup Log", icon="TEXT").filepath = str(failed_log)
     models = selected_model_root(prefs)
     table = layout.box()
     table.label(text="Models · Mixed FP16")

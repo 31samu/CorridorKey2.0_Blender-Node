@@ -21,6 +21,7 @@ else:
 ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/nikopueringer/CorridorKey2.0/blob/main/LICENSE"
 active_setup = None
+failed_log = None
 
 
 def runtime_root(create=False):
@@ -41,6 +42,18 @@ def managed_paths():
         return installer.installed_paths(runtime_root())
     except OSError:
         return None
+
+
+def update_available():
+    if USE_CUDA:
+        return False
+    paths = managed_paths()
+    return paths is not None and paths[1] != installer.backend_path(paths[1].parent)
+
+
+def uses_fork(prefs, checkout):
+    return (not USE_CUDA and not prefs.runtime_checkout and not prefs.runtime_python
+            and checkout == installer.backend_path(checkout.parent))
 
 
 def analysis_paths(prefs):
@@ -71,6 +84,8 @@ class CorridorKeySetup(bpy.types.Operator):
     def description(cls, context, properties):
         if properties.build_native:
             return "Compile and test the optional MPSGraph attention library using Apple's developer tools"
+        if update_available():
+            return "Download and verify the MPS backend update. Reuse installed models, Python and PyTorch"
         return cls.bl_description
 
     def invoke(self, context, event):
@@ -79,6 +94,8 @@ class CorridorKeySetup(bpy.types.Operator):
         if not bpy.app.online_access:
             self.report({"ERROR"}, "Enable Allow Online Access in Blender's System preferences first.")
             return {"CANCELLED"}
+        if update_available():
+            return self.execute(context)
         return context.window_manager.invoke_props_dialog(self, width=360, confirm_text="Download and Install")
 
     def draw(self, context):
@@ -125,6 +142,7 @@ class CorridorKeySetup(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
+        global failed_log
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
         result = self.process.poll()
@@ -132,10 +150,12 @@ class CorridorKeySetup(bpy.types.Operator):
             self.read_progress()
             return {"PASS_THROUGH"}
         self.finish()
+        failed_log = None
         if self.cancelled:
             return {"CANCELLED"}
         if result != 0 or managed_paths() is None:
             label = "Native attention build" if self.build_native else "CorridorKey setup"
+            failed_log = self.log
             self.report({"ERROR"}, f"{label} failed. See {self.log}")
             return {"CANCELLED"}
         if self.build_native:
@@ -192,11 +212,15 @@ class CorridorKeySetupCancel(bpy.types.Operator):
 
 
 def draw_setup(layout, prefs):
+    if failed_log and active_setup is None:
+        layout.operator("wm.path_open", text="Open Failed Setup Log", icon="TEXT").filepath = str(failed_log)
     if active_setup is not None:
         layout.label(text=active_setup.message)
         layout.operator(CorridorKeySetupCancel.bl_idname)
     elif managed_paths() is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
+        if update_available():
+            layout.operator(CorridorKeySetup.bl_idname, text="Update MPS Backend", icon="IMPORT")
         if prefs.runtime_python or prefs.runtime_checkout or prefs.runtime_ffmpeg:
             layout.label(text="Advanced paths override automatic setup.")
     elif not (prefs.runtime_python and prefs.runtime_checkout):
