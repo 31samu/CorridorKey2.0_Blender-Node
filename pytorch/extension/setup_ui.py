@@ -53,7 +53,11 @@ def update_available():
 
 def uses_fork(prefs, checkout):
     return (not USE_CUDA and not prefs.runtime_checkout and not prefs.runtime_python
-            and checkout == installer.backend_path(checkout.parent))
+            and checkout.name.startswith("backend-"))
+
+
+def supports_reconstruction(checkout):
+    return not USE_CUDA and checkout == installer.backend_path(checkout.parent)
 
 
 def analysis_paths(prefs):

@@ -1,14 +1,14 @@
 # PyTorch setup
 
-To build a test ZIP from source, run `blender --command extension build --source-dir pytorch/extension --output-dir <folder>` from the repository root. Use an existing folder outside the repository for the output.
+From the repository root, run `blender --factory-startup --command extension build --source-dir pytorch/extension --output-dir pytorch`. This saves the versioned ZIP in `pytorch/`. On macOS, check Finder visibility with `ls -lO pytorch/*.zip`. If the ZIP is flagged `hidden`, run `chflags nohidden "pytorch/<filename>.zip"` with the actual filename. After verifying the build, move older ZIPs to `../oldVersions/` and update the download links.
 
 1. In Blender 5.3 or later, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP for this edition. Use Apple Silicon for MPS. For CUDA, use Windows x64, an NVIDIA RTX 30-series or newer GPU, a driver that supports CUDA 12.8, and at least 12 GB of free disk space. The current Windows build is for testing.
 2. Enable **Allow Online Access** in Blender. In **Preferences → Add-ons**, expand the CorridorKey PyTorch add-on and click **Set Up CorridorKey**. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. The download is several GB. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
 3. In the scene compositor, choose **Add → Keying → CorridorKey2.0 (MPS)** on Mac or **CorridorKey2.0 (CUDA)** on Windows. Connect the footage, set the scene render resolution and percentage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **More → Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
 
-### Updating from 0.5 on Apple Silicon
+### Updating on Apple Silicon
 
-Install the latest PyTorch ZIP and click **Update MPS Backend** in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/07d531d60252c963fa7c3a42c03ccfb7dd5b9da6), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the old backend folder because it still holds the models. Existing bakes remain usable.
+Install the latest PyTorch ZIP and click **Update MPS Backend** in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/4168bc213ac0ec546255decf82c0d307a7b7c898), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the old backend folder because it still holds the models. Existing bakes remain usable.
 
 Until the update succeeds, analysis continues with the previous backend. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
 
@@ -26,23 +26,34 @@ Until the update succeeds, analysis continues with the previous backend. If the 
 
 Under **More → Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, or **All Frames** to sample it throughout the analysis range. **Alpha Hint Confidence** defaults to 0.95. Set it to zero to skip the hint during analysis.
 
-The node bakes and loads scene-linear EXR in Linear Rec.709. The model keys both green and blue screens. Under **More**, set **Screen** to **Green** or **Blue** and adjust **Despill Strength** (default 0.85). Changes update **Image** immediately after baking. Set strength to zero to keep the original foreground colors. **Matte**, **Edges** and **Raw Foreground** stay unchanged.
+The node prepares scene-linear EXR inputs in Linear Rec.709. The model keys both green and blue screens. Under **More**, set **Screen** to **Green** or **Blue** and adjust **Despill Strength** (default 0.75). Changes update **Image** immediately after baking. Set strength to zero to keep the original foreground colors. **Matte**, **Edges** and **Raw Foreground** stay unchanged.
 
-Starting in 0.6.1, Blender applies despill to the cached raw foreground and uses the cutout’s alpha. The cached EXRs stay unchanged when you adjust despill. New cutout files have no baked-in despill. Existing 0.6.0 nodes with both cached sequences gain the controls when the project reopens. Outside a custom range, **Image** still shows the source.
+Blender applies despill during playback. Version 0.6.3 stores raw foreground RGB and the matte together in one RGBA sequence. The two outputs read the same files. Adjusting despill leaves these files unchanged. Older bakes with separate foreground files still work. Existing 0.6.0 nodes with both cached sequences gain the controls when the project reopens. Outside a custom range, **Image** still shows the source.
 
 On MPS, you can also add the node in a top-level Sequencer strip compositor modifier. Movie and image strips are keyed at their source resolution. Blender applies the strip transforms and scene scaling during playback. Keep the frame range inside the selected strip.
 
 Use **Node Defaults** in the add-on preferences to set Time Awareness, Larger Batches on MPS, Screen, Despill Strength, Alpha Hint Confidence, and Hint Frames for newly added nodes. Saved nodes keep their own settings.
 
-In **Advanced**, **EXR Precision** sets the format for newly baked cutout and raw foreground files. **16-bit Float** keeps caches smaller. **32-bit Float** retains more precision.
+### Cache format
+
+**Cache Format** in the PyTorch add-on preferences affects new bakes. Input plates remain scene-linear EXRs in every mode.
+
+| Format | When to use it |
+| --- | --- |
+| Compressed EXR (default) | Lossless ZIP compression preserves negative values and HDR highlights. |
+| Uncompressed EXR | Faster reads on fast disks, with larger files. |
+| PNG (16-bit) | Compact linear files for SDR work. RGB clips to 0–1 before live despill, so the result can change. |
+
+**Advanced → EXR Precision** offers 16-bit float (default) and 32-bit float for both EXR modes. The current managed MPS backend writes each format directly. On CUDA, older backends and custom paths, the add-on converts the compressed EXR output when needed. Allow additional temporary space for conversion.
+
+**Reset Settings** restores all PyTorch add-on preferences, including custom paths. It keeps existing nodes, baked files, installed models and the downloaded runtime.
 
 ### MPS performance options
 
-The managed MPS fork adds two settings under **Advanced**. They apply to the next analysis.
+Changes under **Advanced** apply to the next analysis.
 
 - **Optimize MPS Inference** defaults to on. The backend loads checkpoint tensors directly, drops unused prediction heads and converts linear and convolution weights to BF16. Turn it off to compare with the original loading and precision settings.
-- **Temporary Frame Cache (MiB)** defaults to zero (off). Set a disk budget to reuse decoded frames during analysis. A 720p clip needs 11.25 MiB per frame. The Analyze estimate includes this space when the clip fits the budget. The backend skips caching if the clip exceeds the budget or half the free space. It releases the temporary file when analysis ends.
-
+- **Fast Stage 2 Reconstruction** is optional on the updated managed MPS backend. Enable **Optimize MPS Inference** first. The model builds overlapping patches and combines them in 32-bit float. Rounding can affect individual colors and matte values, especially bright highlights. Leave it off when exact agreement with the previous backend matters. In the [0.6.5 Blender benchmark](../performance.md#standard-blender-benchmark), it saved 16.5% of Analyze time with Larger Batches on an M1 Pro. See the [pixel comparisons](../performance.md#fast-stage-2-reconstruction).
 - Under the add-on's **Advanced** preferences, click **Build Native Attention** to compile and test the optional MPSGraph kernel. It requires macOS 15 or later and Apple's developer tools. A successful build enables **Use Native MPSGraph Attention**. You can turn it off to compare mattes with the standard PyTorch path. The runtime also uses the standard path if the optional library is unavailable or incompatible.
 - **Larger Batches** is available with **Single Frame** and **Four Frames**. It increases some internal batch sizes without changing the model, resolution, or frame window. Larger batches can use more memory. If a shot runs out of memory, clear the option and analyze again. **Automatic** continues to choose its own batch sizes.
 

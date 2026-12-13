@@ -1,8 +1,8 @@
 # MLX setup
 
-To build a test ZIP from source, run `blender --command extension build --source-dir mlx/extension --output-dir <folder>` from the repository root. Use an existing folder outside the repository for the output.
+From the repository root, run `blender --factory-startup --command extension build --source-dir mlx/extension --output-dir mlx`. This saves the versioned ZIP in `mlx/`. On macOS, check Finder visibility with `ls -lO mlx/*.zip`. If the ZIP is flagged `hidden`, run `chflags nohidden "mlx/<filename>.zip"` with the actual filename. After verifying the build, move older ZIPs to `../oldVersions/` and update the download links.
 
-1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.3.zip?raw=true).
+1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.9.zip?raw=true).
 2. Enable **Allow Online Access** in Blender. Under **Preferences → Add-ons → CorridorKey MLX Node → Models**, click **Set Up Runtime & 720p Model**. Automatic setup requires macOS 26 or later. It downloads about 2.8 GB for the runtime and 720p Single Frame model. To install both Single Frame models in one pass, check **Also download the 1536 × 1024 model** in the setup dialog. The combined download is about 4.1 GB.
 3. In the scene compositor or a Sequencer strip’s Compositor modifier, choose **Add → Keying → CorridorKey2.0 (MLX)**. Connect the footage to **Image**, choose a model resolution and frame range, then click **Analyze**. The bake fits the source into the selected canvas without stretching it.
 

@@ -10,8 +10,8 @@ def cache_estimate(frames, width, height, hint_frames, *, exr_dtype=None, native
     """Uncompressed plate, hint and output bytes. Scratch and compression vary."""
     pixels = width * height
     if exr_dtype:
-        # RGB float input, RGBA cutout and RGB foreground.
-        frame_bytes = pixels * (12 + 7 * (2 if exr_dtype == "half" else 4))
+        # RGB float input and one RGBA output shared by the image and foreground.
+        frame_bytes = pixels * (12 + 4 * (2 if exr_dtype == "half" else 4))
     else:
         # RGB16 plate, RGBA16 cutout and two RGB16 foregrounds. Strip
         # processing temporarily holds native frames before fitting/restoring.
@@ -32,6 +32,7 @@ def contains_only_cache_files(directory):
     frames = re.compile(
         r"(?:baked-input/[0-9]+\.(?:exr|png)|matte-hints/[0-9]+\.png|"
         r"result/(?:cutout|fg|raw_fg)/[0-9]+\.png|"
+        r"result/baked-input_cutout_png/cutout_[0-9]+\.png|"
         r"result/baked-input_(cutout|fg)_exr/\1_[0-9]+\.exr)"
     )
     for folder, dirs, files in directory.walk(on_error=raise_walk_error):

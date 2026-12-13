@@ -60,29 +60,52 @@ def write_frame(path, pixels, params=()):
     temporary.replace(path)
 
 
-def restore_frames(folder, geometry, exr_dtype):
-    exr_type = {"half": cv2.IMWRITE_EXR_TYPE_HALF, "float": cv2.IMWRITE_EXR_TYPE_FLOAT}[exr_dtype]
-    canvas_width = max(w for w, _, _, _, _ in geometry)
-    canvas_height = max(h for _, h, _, _, _ in geometry)
-    for path, frame in zip(sorted(folder.glob("*.exr")), geometry, strict=True):
-        w, h, left, top, turns = frame
-        if not turns and (w, h) == (canvas_width, canvas_height):
-            continue
-        source = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if source is None:
+def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert):
+    """Restore strip orientation and convert older backends' output in one pass."""
+    folder = output / f"baked-input_cutout_{extension}"
+    paths = sorted(folder.glob(f"cutout_*.{extension}"))
+    if geometry is None:
+        geometry = [None] * len(paths)
+    else:
+        canvas = (max(h for _, h, *_ in geometry), max(w for w, *_ in geometry))
+    png = cache_format == "PNG"
+    target = output / ("baked-input_cutout_png" if png else "baked-input_cutout_exr")
+    target.mkdir(exist_ok=True)
+    params = (cv2.IMWRITE_PNG_COMPRESSION, 1) if png else (
+        cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_HALF if exr_dtype == "half" else cv2.IMWRITE_EXR_TYPE_FLOAT,
+        cv2.IMWRITE_EXR_COMPRESSION,
+        cv2.IMWRITE_EXR_COMPRESSION_NO if cache_format == "NONE" else cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+    )
+    for path, frame in zip(paths, geometry, strict=True):
+        if frame:
+            w, h, left, top, turns = frame
+            if not convert and not turns and (h, w) == canvas:
+                continue
+        pixels = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if pixels is None:
             raise ValueError(f"Could not read keyed frame {path.name}")
-        if source.shape[:2] != (canvas_height, canvas_width):
-            raise ValueError(f"Keyed frame {path.name} does not match the model canvas.")
-        pixels = source[top:top + h, left:left + w]
-        write_frame(path, np.rot90(pixels, -turns) if turns else pixels, (cv2.IMWRITE_EXR_TYPE, exr_type))
+        if frame:
+            if pixels.shape[:2] != canvas:
+                raise ValueError(f"Keyed frame {path.name} does not match the model canvas.")
+            pixels = np.rot90(pixels[top:top + h, left:left + w], -turns)
+        if png and extension != "png":
+            pixels = np.rint(np.clip(pixels, 0, 1) * 65535).astype(np.uint16)
+        dest = target / (path.stem + (".png" if png else ".exr"))
+        write_frame(dest, pixels, params)
+        if dest != path:
+            path.unlink()
+    if target != folder:
+        folder.rmdir()
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "key":
-        geometry = json.loads(Path(sys.argv[2]).read_text())
-        subprocess.run(sys.argv[5:], check=True)
-        for folder in json.loads(sys.argv[3]):
-            restore_frames(Path(folder), geometry, sys.argv[4])
+        geometry = None if sys.argv[2] == "-" else json.loads(Path(sys.argv[2]).read_text())
+        output, writer_format, cache_format, exr_dtype = sys.argv[3:7]
+        command = sys.argv[7:]
+        subprocess.run(command, check=True)
+        extension = "png" if writer_format == "PNG" else "exr"
+        finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, writer_format != cache_format)
     else:
         fit_frames(
             Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), json.load(sys.stdin),

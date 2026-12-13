@@ -36,7 +36,7 @@ ALL_FRAMES = "All Frames"
 ANALYSIS_SETTINGS = "Analysis Settings"
 HINT_DESCRIPTION = "Rough alpha for Start Frame or every analyzed frame. A white overlay previews the hint."
 DEFAULT_HINT_CONFIDENCE = 0.95
-DEFAULT_DESPILL = 0.85
+DEFAULT_DESPILL = 0.75
 TIME_AWARENESS_ITEMS = (
     ("AUTO", "Automatic", "Use the largest frame window estimated to fit available GPU memory at this resolution"),
     ("1", "Single Frame", "Use one frame per Stage 1 window"),
@@ -120,7 +120,7 @@ def bake_cache_directory(tree):
 
     expected = {
         (sequence.node_name, sequence.folder, sequence.extension)
-        for sequence in torch_backend.output_sequences(result)
+        for sequence in torch_backend.output_sequences(result, config.get("cache_format"))
     }
     for name in SEQUENCE_NODES:
         image = tree.nodes[name].image
@@ -191,25 +191,27 @@ class CorridorKeyPreferences(AddonPreferences):
     mps_optimized: BoolProperty(
         name="Optimize MPS Inference",
         description="Load weights directly and use BF16 for linear and convolution layers. "
-                    "Disable to compare with the original inference path",
+                    "Saves ~18% in processing time",
         default=True,
     )
-    mps_cache_mb: IntProperty(
-        name="Temporary Frame Cache (MiB)", min=0, default=0,
-        description="Reuse decoded frames during analysis. Zero disables caching. "
-                    "If the full clip exceeds this budget or half the free disk space, skip caching",
+    fast_reconstruction: BoolProperty(
+        name="Fast Stage 2 Reconstruction",
+        description="Reduced Analyze time by ~16% in a 16-frame 720p test on an M1 Pro with Larger Batches. "
+                    "Requires Optimize MPS Inference. Small color and matte differences are possible",
+        default=False,
     )
     native_attention: BoolProperty(
         name="Use Native MPSGraph Attention",
-        description="Use the optional native attention library when available",
+        description="Use the optional native attention library when available. "
+                    "Saves ~5% in processing time",
         default=False,
     )
     cache_root: StringProperty(name="Cache folder", subtype="DIR_PATH")
     discard_inputs: BoolProperty(
         name="Delete Temporary Copies After Analysis",
         description=(
-            "After a successful run, delete only temporary frames and hints created by CorridorKey. "
-            "Keep original videos, images and keyed results. Median cache savings were 37% in local tests. "
+            "After a successful run, delete temporary frames and hints created by CorridorKey. "
+            "Keep original videos, images and keyed results. Saved about 54% of frame storage with compressed EXR in a 720p test. "
             "Savings vary with footage and settings"
         ),
         default=False,
@@ -232,9 +234,19 @@ class CorridorKeyPreferences(AddonPreferences):
     )
     show_advanced: BoolProperty(name="Advanced", default=False)
     show_custom_paths: BoolProperty(name="Custom Paths", default=False)
+    cache_format: EnumProperty(
+        name="Cache Format",
+        description="Output format for new bakes. Analysis always uses scene-linear EXR inputs",
+        items=(
+            ("ZIP", "Compressed EXR", "Lossless ZIP compression preserves HDR colors and reduces disk use"),
+            ("NONE", "Uncompressed EXR", "Preserve HDR colors and skip compression for faster reads on fast disks"),
+            ("PNG", "PNG (16-bit)", "Compact linear PNG clips negative values and highlights above 1"),
+        ),
+        default="ZIP",
+    )
     exr_dtype: EnumProperty(
         name="EXR Precision",
-        description="Precision of the cutout and raw foreground files in new bakes",
+        description="Precision of the RGBA sequence in new EXR bakes",
         items=(
             ("half", "16-bit Float", "Use half-float EXRs for smaller bake caches"),
             ("float", "32-bit Float", "Use full-float EXRs to retain more precision"),
@@ -282,6 +294,9 @@ class CorridorKeyPreferences(AddonPreferences):
         defaults.prop(self, "default_despill_strength", slider=True)
         defaults.prop(self, "default_hint_confidence", slider=True)
         defaults.prop(self, "default_hint_frames")
+        layout.prop(self, "cache_format")
+        if self.cache_format == "PNG":
+            layout.label(text="PNG clips colors outside the 0–1 range.", icon="ERROR")
         layout.prop(self, "discard_inputs")
         layout.prop(self, "delete_cache_on_clear")
         layout.prop(self, "delete_cache_on_node_delete")
@@ -294,9 +309,13 @@ class CorridorKeyPreferences(AddonPreferences):
                 paths = setup_ui.managed_paths()
                 if paths and setup_ui.uses_fork(self, paths[1]):
                     layout.prop(self, "mps_optimized")
-                    layout.prop(self, "mps_cache_mb")
+                    if setup_ui.supports_reconstruction(paths[1]):
+                        row = layout.row()
+                        row.enabled = self.mps_optimized
+                        row.prop(self, "fast_reconstruction")
                 setup_ui.draw_native_attention(layout, self)
-            layout.prop(self, "exr_dtype")
+            if self.cache_format != "PNG":
+                layout.prop(self, "exr_dtype")
             paths = layout.box()
             row = paths.row(align=True)
             row.alignment = "LEFT"
@@ -306,6 +325,26 @@ class CorridorKeyPreferences(AddonPreferences):
                 paths.prop(self, "runtime_checkout")
                 paths.prop(self, "runtime_ffmpeg")
                 paths.prop(self, "cache_root")
+        layout.operator(CorridorKeyResetSettings.bl_idname, icon="LOOP_BACK")
+
+
+class CorridorKeyResetSettings(Operator):
+    bl_idname = "preferences.corridorkey_mps_reset_settings"
+    bl_label = "Reset Settings"
+    bl_description = "Restore all PyTorch preferences, including custom paths. Keep existing nodes, models and bakes"
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title="Reset CorridorKey PyTorch settings?",
+            message="This resets custom paths too. Models, nodes and baked files are kept.",
+            confirm_text="Reset Settings",
+        )
+
+    def execute(self, context):
+        prefs = context.preferences.addons[ADDON_ID].preferences
+        for name in CorridorKeyPreferences.__annotations__:
+            prefs.property_unset(name)
+        return {"FINISHED"}
 
 
 def seed_custom_range(node, context):
@@ -827,15 +866,8 @@ def estimate_cache(node, scene, prefs, count):
     if image_input_link(node, socket_name=ALPHA_HINT) and node.inputs[HINT_CONFIDENCE].default_value > 0:
         hints = count if node.inputs[HINT_FRAMES].default_value == ALL_FRAMES else 1
     width, height = native if strip else scene_size(scene)
-    estimate = analysis.cache_estimate(count, width, height, hints, exr_dtype=prefs.exr_dtype)
-    if not USE_CUDA and prefs.mps_cache_mb:
-        paths = setup_ui.managed_paths()
-        if paths and setup_ui.uses_fork(prefs, paths[1]):
-            # Two RGB BF16 views per frame, padded to the backend's 128-pixel grid.
-            extra = count * ((width + 127) // 128) * ((height + 127) // 128) * 128**2 * 12
-            if extra <= prefs.mps_cache_mb * 2**20:
-                estimate += extra
-    return estimate
+    precision = "half" if prefs.cache_format == "PNG" else prefs.exr_dtype
+    return analysis.cache_estimate(count, width, height, hints, exr_dtype=precision)
 
 
 def analysis_inputs(node, scene, config):
@@ -942,16 +974,19 @@ def prepare_analysis(context, node, prefs, destination):
             raise ValueError("Use the scene compositor for CUDA analysis. Sequencer strip compositing requires MPS.")
         config["python"] = str(python)
     config["linear_color_space"] = torch_backend.LINEAR_COLOR_SPACE
+    config["cache_format"] = prefs.cache_format
     config["exr_dtype"] = prefs.exr_dtype
     config["time_awareness"] = node.temporal
     config["larger_batches"] = not USE_CUDA and node.temporal != "AUTO" and node.larger_batches
     config["native_attention"] = not USE_CUDA and prefs.native_attention
     if setup_ui.uses_fork(prefs, checkout):
         config["mps_optimized"] = prefs.mps_optimized
-        config["mps_cache_mb"] = prefs.mps_cache_mb
+        current = setup_ui.supports_reconstruction(checkout)
+        config["native_formats"] = current or checkout.name == "backend-ed2f3b3b83be2b418ae09c962f9a3202a1d94172"
+        config["fast_reconstruction"] = current and prefs.mps_optimized and prefs.fast_reconstruction
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
-    return config, command, torch_backend.output_sequences(output)
+    return config, command, torch_backend.output_sequences(output, config["cache_format"])
 
 
 class CorridorKeyAnalyze(Operator):
@@ -1104,9 +1139,12 @@ class CorridorKeyAnalyze(Operator):
             else:
                 progress = torch_backend.read_progress(data)
                 if progress and progress[2] == progress[3]:
-                    # Staged MPS inference emits no progress lines during EXR export.
-                    folder = self.sequences[0].folder
-                    while self.exported < self.frame_count and (folder / f"cutout_{self.exported:06d}.exr").is_file():
+                    # Older and CUDA backends write EXRs before optional conversion.
+                    sequence = self.sequences[0]
+                    if not self.config.get("native_formats"):
+                        sequence = torch_backend.output_sequences(self.destination / "result")[0]
+                    while (self.exported < self.frame_count and
+                           (sequence.folder / f"cutout_{self.exported:06d}{sequence.extension}").is_file()):
                         self.exported += 1
                     progress = (3, "Writing frames", self.exported, self.frame_count)
                 elif not progress:
@@ -1240,7 +1278,7 @@ def draw_keying_menu(self, context):
 
 
 CLASSES = (
-    *setup_ui.CLASSES, CorridorKeyPreferences, CorridorKeyNode,
+    *setup_ui.CLASSES, CorridorKeyPreferences, CorridorKeyResetSettings, CorridorKeyNode,
     CorridorKeyAnalyze, CorridorKeyCancel, CorridorKeyClearBake,
 )
 

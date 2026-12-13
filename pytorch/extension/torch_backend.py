@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the CorridorKey 2.0 PyTorch CLI for MPS or CUDA."""
 
-import json
 import os
 from pathlib import Path
 import re
@@ -29,20 +28,25 @@ def validate_runtime(python, checkout, ffmpeg):
 
 
 def analysis_command(python, checkout, ffmpeg, config, output, fps):
+    cache_format = config["cache_format"]
+    native = config.get("native_formats", False)
+    writer_format = cache_format if native else "ZIP"
+    extension = "png" if writer_format == "PNG" else "exr"
     command = [
         str(python), "-E", "-s", "-X", "utf8", "-u", str(checkout / "infer.py"),
         "--input", config["destination"], "--output_dir", str(output),
-        "--output_format", "exr", "--outputs", "cutout", "fg",
-        "--exr_dtype", config["exr_dtype"],
+        "--output_format", extension, "--outputs", "cutout",
+        "--exr_dtype", "float" if cache_format == "PNG" else config["exr_dtype"],
         "--despill_strength", str(config["despill_strength"]),
         "--frame_dir_linear", "--frame_dir_fps", str(fps),
         "--ffmpeg_bin", str(ffmpeg), "--temp_dir", str(output.parent / "scratch"),
     ]
-    if not USE_CUDA:
-        if config.get("mps_optimized"):
-            command.append("--mps_bf16")  # Includes fast loading.
-        if config.get("mps_cache_mb"):
-            command.extend(("--mps_cache_mb", str(config["mps_cache_mb"])))
+    if writer_format == "NONE":
+        command.extend(("--exr_compression", "none"))
+    if not USE_CUDA and config.get("mps_optimized"):
+        command.append("--mps_bf16")  # Includes fast loading.
+        if config.get("fast_reconstruction"):
+            command.append("--mps_fast_reconstruction")
     if (temporal := config["time_awareness"]) != "AUTO":
         frames = int(temporal)
         command.extend(("--hann_chunk", str(frames), "--hann_stride", str(max(1, frames // 2)), "--low_vram"))
@@ -58,20 +62,25 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if hint := config.get("hint"):
         hint_option = "--hint_video" if hint["every_frame"] else "--hint_first_frame"
         command.extend((hint_option, hint["path"], "--hint_quality", str(hint["confidence"])))
-    if config["context"] == "strip":
-        geometry = Path(config["destination"]) / "geometry.json"
-        folders = [str(sequence.folder) for sequence in output_sequences(output)]
+    strip = config["context"] == "strip"
+    if strip or writer_format != cache_format:
+        geometry = str(Path(config["destination"]) / "geometry.json") if strip else "-"
         return [
             str(python), "-I", str(Path(__file__).with_name("fit_bake.py")), "key",
-            str(geometry), json.dumps(folders), config["exr_dtype"], *command,
+            geometry, str(output), writer_format, cache_format, config["exr_dtype"], *command,
         ]
     return command
 
 
-def output_sequences(output):
+def output_sequences(output, cache_format="ZIP"):
+    # Two Blender data-blocks read the same RGBA pixels with different alpha
+    # handling. Only pre-0.6.3 bake records have a separate RGB sequence.
+    ext = "png" if cache_format == "PNG" else "exr"
+    folder = output / f"baked-input_cutout_{ext}"
+    raw = folder if cache_format is not None else output / "baked-input_fg_exr"
     return (
-        OutputSequence(KEYED_FRAMES, output / "baked-input_cutout_exr", ".exr", "STRAIGHT", LINEAR_COLOR_SPACE),
-        OutputSequence(RAW_FOREGROUND, output / "baked-input_fg_exr", ".exr", "NONE", LINEAR_COLOR_SPACE),
+        OutputSequence(KEYED_FRAMES, folder, f".{ext}", "STRAIGHT", LINEAR_COLOR_SPACE),
+        OutputSequence(RAW_FOREGROUND, raw, f".{ext}", "NONE", LINEAR_COLOR_SPACE),
     )
 
 
@@ -87,7 +96,6 @@ def preparation_message(data):
         (b"Hann stage1:", "Analyzing windows"),
         (b"frozen VFM prepass:", "Extracting features"),
         (b"RVM continuous prepass:", "Preparing motion features"),
-        (b"Preparing temporary frame cache", "Decoding frames"),
     ):
         if marker in data:
             return f"2/3 · {label}…"
