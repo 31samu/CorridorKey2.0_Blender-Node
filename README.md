@@ -3,17 +3,17 @@
 
 ### important stuff
   
-This is a blender add-on integration of CorridorKEy2.0 by Niko Pueringer [↗](https://github.com/nikopueringer/CorridorKey2.0) and includes Peter Teravskis' MLX port [↗](https://github.com/peterteravskis/corridorkey-v2-mlx) in that version of the extension. It is not affiliated with them.
+This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [↗](https://github.com/nikopueringer/CorridorKey2.0) and includes Peter Teravskis' MLX port [↗](https://github.com/peterteravskis/corridorkey-v2-mlx) in that version of the extension. It is not affiliated with them.
 
-The universal PyTorch edition [↗](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Windows still needs testing.\
-**[-> Download PyTorch Universal](pytorch/corridorkey_mps_compositor-0.6.6.zip?raw=true)**
+The universal PyTorch edition [↗](pytorch/README.md) provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Both use the same pinned backend fork. Windows still needs testing.\
+**[-> Download PyTorch Universal](pytorch/corridorkey_pytorch_compositor-0.7.2.zip?raw=true)** · [Upgrading from 0.6.6 or earlier](pytorch/Setup.md#upgrading-from-the-mps-extension)
 
-While much more performant for Apple Silicon, feature-wise this implementation [↗](mlx/README.md) is very limited.\
-**[-> Download MLX for Apple Silicon](mlx/corridorkey_mlx_compositor-0.4.9.zip?raw=true)**
+The MLX port [↗](mlx/README.md) is mainly limited in resolution but offers much better perfromance on Apple Silicon (for now).\
+[-> Download MLX for Apple Silicon](mlx/corridorkey_mlx_compositor-0.4.11.zip?raw=true)
 
 ### Performance
 
-[Blender 5.3 benchmark](performance.md) · M1 Pro, 16 GB · 16 frames at 720p · Single Frame
+[Blender 5.3 benchmark](performance.md#standard-blender-benchmark) · [Where MPS time goes](performance.md#where-mps-analysis-time-goes) · M1 Pro, 16 GB · 16 frames at 720p · Single Frame
 
 | Edition | Analyze | Per frame | Peak backend memory |
 | --- | ---: | ---: | ---: |

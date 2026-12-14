@@ -3,20 +3,14 @@
 
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 import uuid
 
 import bpy
 
-from . import process_control
-from .torch_backend import BACKEND_NAME, USE_CUDA
-
-if USE_CUDA:
-    from . import setup_cuda_runtime as installer
-else:
-    from . import setup_runtime as installer
+from . import process_control, runtime_target, setup_runtime as installer
+from .runtime_target import BACKEND_NAME, UNSUPPORTED
 
 ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/nikopueringer/CorridorKey2.0/blob/main/LICENSE"
@@ -25,13 +19,24 @@ failed_log = None
 
 
 def runtime_root(create=False):
-    if USE_CUDA and (local := os.environ.get("LOCALAPPDATA")):
-        path = Path(local) / "CorridorKeyBlender" / "cuda-1"
+    target = runtime_target.TARGET
+    if target is None:
+        raise OSError(UNSUPPORTED)
+    if target.system == "win32" and (local := os.environ.get("LOCALAPPDATA")):
+        path = Path(local) / "CorridorKeyBlender" / target.folder
         if create:
             path.mkdir(parents=True, exist_ok=True)
         return path
-    folder = "cuda-1" if USE_CUDA else "runtime-1"
-    path = bpy.utils.extension_path_user(ADDON_ID, path=folder, create=create)
+    folder = target.folder
+    # Virtual environments can contain absolute paths. Reuse an existing install in place.
+    legacy_id = ADDON_ID.rpartition(".")[0] + ".corridorkey_mps_compositor"
+    path = bpy.utils.extension_path_user(ADDON_ID, path=folder)
+    if path and not Path(path).exists():
+        legacy = bpy.utils.extension_path_user(legacy_id, path=folder)
+        if legacy and installer.installed_paths(Path(legacy), runtime_target.TARGET):
+            return Path(legacy)
+    if create:
+        path = bpy.utils.extension_path_user(ADDON_ID, path=folder, create=True)
     if not path:
         raise OSError("Could not locate CorridorKey's extension storage.")
     return Path(path)
@@ -39,28 +44,30 @@ def runtime_root(create=False):
 
 def managed_paths():
     try:
-        return installer.installed_paths(runtime_root())
+        return installer.installed_paths(runtime_root(), runtime_target.TARGET)
     except OSError:
         return None
 
 
 def update_available():
-    if USE_CUDA:
-        return False
     paths = managed_paths()
     return paths is not None and paths[1] != installer.backend_path(paths[1].parent)
 
 
 def uses_fork(prefs, checkout):
-    return (not USE_CUDA and not prefs.runtime_checkout and not prefs.runtime_python
+    return (not prefs.runtime_checkout and not prefs.runtime_python
             and checkout.name.startswith("backend-"))
 
 
-def supports_reconstruction(checkout):
-    return not USE_CUDA and checkout == installer.backend_path(checkout.parent)
+def supports_model_reuse(checkout):
+    # Both revisions support the worker protocol, direct writers and fast reconstruction.
+    return (checkout == installer.backend_path(checkout.parent)
+            or checkout.name == "backend-4168bc213ac0ec546255decf82c0d307a7b7c898")
 
 
 def analysis_paths(prefs):
+    if runtime_target.TARGET is None:
+        raise ValueError(UNSUPPORTED)
     if prefs.runtime_python or prefs.runtime_checkout:
         if not prefs.runtime_python or not prefs.runtime_checkout:
             raise ValueError(f"Set both Advanced {BACKEND_NAME} paths or clear both to use automatic setup.")
@@ -78,7 +85,7 @@ def analysis_paths(prefs):
 
 
 class CorridorKeySetup(bpy.types.Operator):
-    bl_idname = "preferences.corridorkey_mps_setup"
+    bl_idname = "preferences.corridorkey_pytorch_setup"
     bl_label = "Set Up CorridorKey"
     bl_description = f"Install the PyTorch {BACKEND_NAME} runtime, FFmpeg, and original CorridorKey models"
 
@@ -89,7 +96,7 @@ class CorridorKeySetup(bpy.types.Operator):
         if properties.build_native:
             return "Compile and test the optional MPSGraph attention library using Apple's developer tools"
         if update_available():
-            return "Download and verify the MPS backend update. Reuse installed models, Python and PyTorch"
+            return f"Download and verify the {BACKEND_NAME} backend update. Reuse installed models, Python and PyTorch"
         return cls.bl_description
 
     def invoke(self, context, event):
@@ -105,7 +112,7 @@ class CorridorKeySetup(bpy.types.Operator):
     def draw(self, context):
         self.layout.label(text="Downloads Python, PyTorch, FFmpeg, and the model files.")
         self.layout.label(text="The download is several GB and is shared across resolutions.")
-        if USE_CUDA:
+        if BACKEND_NAME == "CUDA":
             self.layout.label(text="Allow 12 GB free. Requires an RTX 30-series or newer GPU.")
         self.layout.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
 
@@ -113,12 +120,11 @@ class CorridorKeySetup(bpy.types.Operator):
         global active_setup
         if active_setup is not None or (not self.build_native and not bpy.app.online_access):
             return {"CANCELLED"}
-        if USE_CUDA:
-            if self.build_native or platform.machine().lower() not in {"amd64", "x86_64"}:
-                self.report({"ERROR"}, "CUDA setup requires x64 Windows. Native attention setup is for Apple Silicon.")
-                return {"CANCELLED"}
-        elif sys.platform != "darwin" or platform.machine() != "arm64":
-            self.report({"ERROR"}, "CorridorKey MPS setup requires Apple Silicon.")
+        if runtime_target.TARGET is None:
+            self.report({"ERROR"}, UNSUPPORTED)
+            return {"CANCELLED"}
+        if self.build_native and not runtime_target.is_mps():
+            self.report({"ERROR"}, "Native attention setup requires Apple Silicon.")
             return {"CANCELLED"}
         try:
             root = runtime_root(create=True)
@@ -205,7 +211,7 @@ class CorridorKeySetup(bpy.types.Operator):
 
 
 class CorridorKeySetupCancel(bpy.types.Operator):
-    bl_idname = "preferences.corridorkey_mps_setup_cancel"
+    bl_idname = "preferences.corridorkey_pytorch_setup_cancel"
     bl_label = "Cancel Setup"
 
     def execute(self, context):
@@ -224,7 +230,7 @@ def draw_setup(layout, prefs):
     elif managed_paths() is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
         if update_available():
-            layout.operator(CorridorKeySetup.bl_idname, text="Update MPS Backend", icon="IMPORT")
+            layout.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
         if prefs.runtime_python or prefs.runtime_checkout or prefs.runtime_ffmpeg:
             layout.label(text="Advanced paths override automatic setup.")
     elif not (prefs.runtime_python and prefs.runtime_checkout):

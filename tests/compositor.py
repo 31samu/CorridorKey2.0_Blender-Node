@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from importlib import import_module
+from types import SimpleNamespace
+from unittest import TestCase
+
+import bpy
+
+from nodes import new_node
+
+
+def config_for(addon, node, root):
+    context = SimpleNamespace(scene=bpy.context.scene, space_data=SimpleNamespace(node_tree=node.id_data))
+    return addon.bake_config(context, node, root, (16, 16))
+
+
+def check_effects(addon, root):
+    tree, _, node = new_node(addon)
+    effects = bpy.context.scene.compositor_effects
+    with TestCase().assertRaisesRegex(ValueError, "scene compositor"):
+        config_for(addon, node, root)
+    effects.new("Target").node_group = tree
+    config = config_for(addon, node, root)
+    assert (config["context"], config["effect"]) == ("effect", 0)
+    other, _, second = new_node(addon)
+    effects.new("Second").node_group = other
+    effects.active = effects[0]
+    assert config_for(addon, second, root)["effect"] == 1
+    effects.active = effects[1]
+    assert config_for(addon, node, root)["effect"] == 0
+
+
+def check_strip(addon, root):
+    tree, source, node = new_node(addon)
+    path = root / "plate.png"
+    source.image.save(filepath=str(path))
+    editor = bpy.context.scene.sequence_editor_create()
+    strip = editor.strips.new_image("Plate", str(path), 1, 21)
+    strip.right_handle = 26
+    strip.left_handle = 22
+    editor.active_strip = strip
+    modifier = strip.modifiers.new("Keying", "COMPOSITOR")
+    modifier.node_group = tree
+    config = config_for(addon, node, root)
+    assert (config["context"], config["strip"], config["effect"]) == ("strip", strip.name, modifier.name)
+    assert (config["first"], config["last"]) == (22, 25)
+    before = addon.analysis_inputs(node, bpy.context.scene, config)
+    strip.right_handle = 25
+    assert addon.analysis_inputs(node, bpy.context.scene, config) != before
+    node.range_mode = "CUSTOM"
+    node.bake_end = 25
+    with TestCase().assertRaisesRegex(ValueError, "inside the selected strip"):
+        config_for(addon, node, root)
+
+
+def check_render(addon, root):
+    # Exercise the actual bake worker in this disposable scene without a model.
+    tree, source, node = new_node(addon)
+    source.image.generated_color = (1, 0, 0, 1)
+    tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    tree.links.new(node.outputs["Image"], tree.nodes.new("NodeGroupOutput").inputs["Image"])
+    effects = bpy.context.scene.compositor_effects
+    effects.new("Target").node_group = tree
+    effects.new("Later").node_group = tree.copy()
+    effects.active = effects[1]
+    config = config_for(addon, node, root)
+    if hasattr(addon, "torch_backend"):
+        config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
+    worker = import_module(addon.__name__ + ".bake_input")
+    worker.bake(config)
+    assert effects[0].node_group != tree and not effects[1].enable_for_render
+    assert tree.nodes.get(node.name) and not effects[0].node_group.nodes.get(node.name)
+    suffix = "exr" if hasattr(addon, "torch_backend") else "png"
+    plate = bpy.data.images.load(str(root / "baked-input" / f"000000.{suffix}"))
+    assert plate.size[:] == (16, 16)
+    assert plate.pixels[0] > 0.99 and max(plate.pixels[1:3]) < 0.01

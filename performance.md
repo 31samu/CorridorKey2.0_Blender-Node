@@ -1,41 +1,100 @@
-# Performance measurements
+# CorridorKey performance
 
-## Apple M1 Pro · 16 GB unified memory
+**PyTorch 0.7.2 on MPS took 56.94 seconds to analyze 16 frames at 720p** on a 16 GB Apple M1 Pro with Larger Batches and Fast Stage 2 Reconstruction. That’s 3.56 s per frame including Blender’s input bake, model loading and export. The backend peaked at 5.58 GiB.
 
-### Standard Blender benchmark
+[Version comparison](#what-changed-in-072) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
 
-Blender 5.3.0, 16 frames from `pink-outfit-720p.mp4` at 25 fps in the scene compositor. Despill was 0.5 with no alpha hint or garbage mask. Each result is the median of three timed runs after one warm-up.
+## What changed in 0.7.2
 
-| Build | Working canvas | Time awareness in Stage 1 | Median Analyze | Time per frame | Median backend wall time | Peak backend footprint |
+The [updated MPS backend](https://github.com/31samu/CorridorKey2.0/commit/416c342678898110ad85882548ce77639f5060ca) reuses the indices that group image patches into attention windows. With **Optimize MPS Inference** enabled, it also runs large matrix projections in FP32 while storing weights in BF16. It keeps the original calculation when an FP32 input or output would exceed 128 MiB. The two changes saved **7.16 s with the model already loaded** in the paired test.
+
+| Blender Analyze · 16 frames | 0.7.1 | 0.7.2 | Time saved | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Cold start | 60.27 s | **52.58 s** | 7.68 s | 12.8% |
+| Repeat with model loaded | 47.07 s | **39.91 s** | 7.16 s | 15.2% |
+
+**Output quality.** All 16 EXRs matched 0.7.1 byte for byte. The portrait, bright motion blur, four-frame and Automatic checks also matched. [See verification results](#output-verification).
+
+The headline is the [median of three runs](#standard-blender-benchmark). This table uses one pair per version in separate sessions, with the same Single Frame and reconstruction settings. A **cold start** launches a new worker with weights already on disk. A **repeat** reuses that worker with a fresh result cache. Savings use unrounded times.
+
+## Where MPS analysis time goes
+
+**Stage 1 and Stage 2 account for 80% of a repeat analysis.** In 0.7.2, keeping the model loaded saved 12.68 s overall. Blender still bakes the input, extracts features and processes every frame again.
+
+### One analysis from click to result
+
+| Phase | Cold 0.7.1 | Cold 0.7.2 | Repeat 0.7.1 | Repeat 0.7.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bake inputs in Blender | 1.75 s | 1.51 s | 2.15 s | 2.08 s |
+| Prepare model and inspect input | 13.10 s | 12.92 s | 0.88 s | 0.82 s |
+| Extract motion features | 1.15 s | 1.31 s | 1.10 s | 1.37 s |
+| Extract features and prepare Stage 1 | 4.02 s | 3.79 s | 3.45 s | 3.39 s |
+| Stage 1 · process temporal windows | 14.87 s | 12.56 s | 14.46 s | 11.92 s |
+| Stage 2 · refine, reconstruct and export EXRs | 25.16 s | 20.25 s | 24.79 s | 20.15 s |
+| Clean up and load results in Blender | 0.21 s | 0.24 s | 0.24 s | 0.17 s |
+| **Analyze** | 60.27 s | 52.58 s | 47.07 s | 39.91 s |
+
+**Stage 2 contributed the largest saving.** On repeat it took 4.64 s less, while Stage 1 took 2.54 s less. The two stages together fell from 39.25 to 32.07 s. Stage 2 includes transfers and overlapping writes. Log polling every 50 ms makes the phase boundaries approximate. [Timing method](#measuring-model-reuse).
+
+## Standard Blender benchmark
+
+Blender 5.3.0 · Apple M1 Pro · 16 GB unified memory · 16 frames at 25 fps
+
+Times are **medians of three timed bakes** after one warm-up. [Release settings](#release-settings)
+
+- **Analyze** includes baking in Blender, running the backend and loading results.
+- **Backend** measures the part of Analyze from worker launch to exit.
+- **Peak** is the highest backend memory footprint during the three timed runs.
+
+### PyTorch MPS at 1280 × 720
+
+PyTorch 2.9.1 · BF16 · 1280 × 768 padded canvas · Single Frame unless specified
+
+| Version | Settings | Analyze | Per frame | Backend | Peak |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **0.7.2** | **Optimized, Larger Batches, Fast Stage 2** | **56.94 s** | **3.56 s** | **54.59 s** | **5.58 GiB** |
+| 0.6.5 | Optimized, Larger Batches, Fast Stage 2 | 62.82 s | 3.93 s | 60.83 s | 5.58 GiB |
+| 0.6.5 | Optimized, Larger Batches | 75.20 s | 4.70 s | 72.90 s | 5.58 GiB |
+| 0.6.0 | Optimized, Larger Batches, native attention | 69.79 s | 4.36 s | 67.92 s | 5.59 GiB |
+| 0.6.0 | Optimized, Larger Batches | 73.38 s | 4.59 s | 71.26 s | 5.58 GiB |
+| 0.5.2 | Larger Batches, native attention | 80.61 s | 5.04 s | 78.30 s | 7.41 GiB |
+| 0.5.2 | Larger Batches | 85.45 s | 5.34 s | 82.97 s | 7.42 GiB |
+| 0.5.1 | Native attention | 85.69 s | 5.36 s | 83.30 s | 7.41 GiB |
+| 0.5.1 | Stock, Four Frames | 98.43 s | 6.15 s | 93.86 s | 7.46 GiB |
+| 0.5.1 | Stock | 98.42 s | 6.15 s | 95.86 s | 7.41 GiB |
+
+**0.7.2 runs** · Warm-up 57.978 s · Timed runs 57.092, 56.691, 56.937 s
+
+Keep Model Loaded and native attention were off for 0.7.2. Every run used a new process and cache directory. All four sets of EXRs matched the 0.7.1 reference.
+
+### MLX
+
+Mixed FP16 · Three 16-bit PNG sequences per analysis
+
+| Version | Canvas | Stage 1 | Analyze | Per frame | Backend | Peak |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| MLX 0.4.0 · mixed FP16 | 1280 × 720 | No · 1 frame, stride 1 | 29.23 s | 1.83 s | 26.48 s | 3.93 GiB |
-| MLX 0.4.3 · mixed FP16 | 1280 × 720 | No · 1 frame, stride 1 | 29.81 s | 1.86 s | 26.92 s | 3.94 GiB |
-| MLX 0.4.3 · mixed FP16 | 1280 × 720 | Yes · 4 frames, stride 2 | 33.22 s | 2.08 s | 30.30 s | 4.31 GiB |
-| MLX 0.4.3 · mixed FP16 | 1536 × 1024 | No · 1 frame, stride 1 | 47.30 s | 2.96 s | 42.32 s | 4.21 GiB |
-| MLX 0.4.3 · mixed FP16 | 1536 × 1024 | Yes · 4 frames, stride 2 | 52.76 s | 3.30 s | 47.68 s | 4.81 GiB |
-| MPS 0.5.1 · mixed BF16 | 1280 × 720 | No · 1 frame, stride 1 | 98.42 s | 6.15 s | 95.86 s | 7.41 GiB |
-| MPS 0.5.1 · mixed BF16 | 1280 × 720 | Yes · 4 frames, stride 2 | 98.43 s | 6.15 s | 93.86 s | 7.46 GiB |
-| MPS 0.5.1 · mixed BF16 with native MPSGraph attention | 1280 × 720 | No · 1 frame, stride 1 | 85.69 s | 5.36 s | 83.30 s | 7.41 GiB |
-| MPS 0.5.2 · mixed BF16 with Larger Batches | 1280 × 720 | No · 1 frame, stride 1 | 85.45 s | 5.34 s | 82.97 s | 7.42 GiB |
-| MPS 0.5.2 · mixed BF16 with Larger Batches and native MPSGraph attention | 1280 × 720 | No · 1 frame, stride 1 | 80.61 s | 5.04 s | 78.30 s | 7.41 GiB |
-| MPS 0.6.0 · optimized BF16 with Larger Batches | 1280 × 720 | No · 1 frame, stride 1 | 73.38 s | 4.59 s | 71.26 s | 5.58 GiB |
-| MPS 0.6.0 · optimized BF16 with Larger Batches and native MPSGraph attention | 1280 × 720 | No · 1 frame, stride 1 | 69.79 s | 4.36 s | 67.92 s | 5.59 GiB |
-| MPS 0.6.5 · optimized BF16 with Larger Batches | 1280 × 720 | No · 1 frame, stride 1 | 75.20 s | 4.70 s | 72.90 s | 5.58 GiB |
-| MPS 0.6.5 · same with Fast Stage 2 Reconstruction | 1280 × 720 | No · 1 frame, stride 1 | 62.82 s | 3.93 s | 60.83 s | 5.58 GiB |
+| 0.4.3 | 1280 × 720 | Single Frame | 29.81 s | 1.86 s | 26.92 s | 3.94 GiB |
+| 0.4.3 | 1280 × 720 | Four Frames | 33.22 s | 2.08 s | 30.30 s | 4.31 GiB |
+| 0.4.3 | 1536 × 1024 | Single Frame | 47.30 s | 2.96 s | 42.32 s | 4.21 GiB |
+| 0.4.3 | 1536 × 1024 | Four Frames | 52.76 s | 3.30 s | 47.68 s | 4.81 GiB |
+| 0.4.0 | 1280 × 720 | Single Frame | 29.23 s | 1.83 s | 26.48 s | 3.93 GiB |
 
-- **MLX 0.4.3.** Four Frames took 11.4% longer at 720p and 11.6% longer at 1536 × 1024.
-- **MPS.** At 720p, stock MPS 0.5.1 took 3.37× as long as MLX 0.4.0 in Single Frame. Four Frames took about the same time as Single Frame on MPS. Native MPSGraph attention reduced the stock single-frame time by 12.9%. In MPS 0.5.2, Larger Batches reduced it by 13.2%, and both options together reduced it by 18.1% to 80.61 s.
+MLX 0.4.3 took 11.4% longer with Four Frames at 720p and 11.6% longer at 1536 × 1024. The two editions write different outputs, so these results compare complete Blender workflows.
+
+<details>
+<summary>Benchmark settings, historical run times and pixel differences</summary>
+
+- **MPS.** At 720p, stock MPS 0.5.1 took 3.37× as long as MLX 0.4.0 in Single Frame. Four Frames took about the same time as Single Frame on MPS. Native MPSGraph attention reduced the stock single-frame time by 12.9%. In MPS 0.5.2, Larger Batches reduced the stock 0.5.1 time by 13.2%, and both options together reduced it by 18.1% to 80.61 s.
 - **MPS 0.6.0.** With Larger Batches, median Analyze time was 14.1% lower than the earlier 0.5.2 result with the same window and batch sizes. The two versions ran in separate sessions. With 0.6.0, enabling native attention reduced median Analyze time by another 4.9% with little change in memory use.
-
 - **MPS 0.6.5.** Fast Stage 2 Reconstruction saved 12.38 s (16.5%) of median Analyze time. Peak backend memory rounded to 5.58 GiB and output size to 53.60 MiB in both modes.
 
 #### Test notes
 
-Backend wall time includes model loading and output writes. Peak backend footprint is the highest macOS `time -l` peak memory footprint among the three timed backend processes. MLX wrote cutout, despilled foreground, and raw foreground as 16-bit PNGs. MPS used PyTorch 2.9.1. Earlier builds wrote separate cutout and foreground EXRs. Version 0.6.5 wrote one ZIP half-float RGBA EXR per frame. The MLX backend reports its 24 fps default for PNG sequences even though the Blender scene ran at 25 fps. The 720p model padded to 1280 × 768. For 1536 × 1024, Blender fit the same 16:9 footage at 1536 × 864 inside the larger canvas.
+Backend wall time includes model loading and output writes. Peak backend footprint is the highest macOS `time -l` peak memory footprint among the three timed backend processes. MLX wrote cutout, despilled foreground, and raw foreground as 16-bit PNGs. MPS used PyTorch 2.9.1. Earlier builds wrote separate cutout and foreground EXRs. Versions 0.6.5 and 0.7.2 wrote one ZIP half-float RGBA EXR per frame. The MLX backend reports its 24 fps default for PNG sequences even though the Blender scene ran at 25 fps. The 720p model padded to 1280 × 768. For 1536 × 1024, Blender fit the same 16:9 footage at 1536 × 864 inside the larger canvas.
 
 The optional MPSGraph kernel was built in a scratch checkout with the same model files and batch sizes as stock single-frame MPS. All four bakes completed and logged that native attention was enabled. The logs also printed `Failed to import MPS module`. In the two median-time single-frame runs, the absolute alpha difference averaged 0.00035 on a 0–1 scale. About 0.026% of pixels differed by more than 0.10.
 
-The 0.5.2 preset raised full-attention query chunks from 128 to 512 tokens, Swin batches from 1 to 4, and MLP chunks from 4,096 to 16,384 tokens. Compared with the median stock MPS run, mean absolute alpha differences were 0.00021 with Larger Batches and 0.00038 with both options. One pixel differed by more than 0.10 with Larger Batches alone. With both options, 0.029% of pixels exceeded that threshold.
+The 0.5.2 Larger Batches preset raised full-attention query chunks from 128 to 512 tokens, Swin batches from 1 to 4, and MLP chunks from 4,096 to 16,384 tokens. Compared with the median stock MPS run, mean absolute alpha differences were 0.00021 with Larger Batches and 0.00038 with both options. One pixel differed by more than 0.10 with Larger Batches alone. With both options, 0.029% of pixels exceeded that threshold.
 
 The MPS 0.5.2 runs used the same benchmark in a separate session. Their warm-ups took 114.88 s with Larger Batches and 124.22 s with both options.
 
@@ -54,7 +113,200 @@ The packaged 0.6.5 extension used [backend 4168bc2](https://github.com/31samu/Co
 
 The final interval fell by 31.2%. The four runs within each mode matched by SHA-256. Between modes, 526 of 14,745,600 alpha samples changed, with a maximum absolute difference of 0.00391. Across raw RGB channels, 5,039 samples changed and the maximum difference was 0.05664. The earlier [backend-only test](#fast-stage-2-reconstruction) used a different session and timing scope. Version 0.6.6 only changes the tooltip and version metadata.
 
+</details>
+
+## Optimization results
+
+### What worked
+
+| Change | Measured benefit | Trade-off |
+| --- | --- | --- |
+| [Window indices and FP32 projections](#what-changed-in-072) | About 7 s saved on 16 frames in Blender. | Temporary FP32 memory use depends on frame size. |
+| [Keep Model Loaded](#measuring-model-reuse) | Saved 12.68 s on a repeat analysis in 0.7.2. | Holds weights in RAM for five idle minutes or until you unload them. |
+| [Fast Stage 2 Reconstruction](#fast-stage-2-reconstruction) | Cut the 0.6.5 median from 75.20 to 62.82 s. | Optional. Changes some alpha and RGB values, especially highlights. |
+| [Optimized MPS inference](#mps-fork-verification) | Peak memory fell from 7.36 to 5.58 GiB in a backend check. | Uses BF16 weights. Check precision on your footage. |
+| [Native attention](#standard-blender-benchmark) | Saved 3.59 s with Larger Batches in 0.6.0. | Requires an extra build and can change the matte. |
+| [Live despill and one RGBA sequence](#output-storage-with-live-despill) | Saved 47.9% of output space. Despill adjustments no longer require reanalysis. | ZIP EXR preserves highlights. PNG clips values outside 0–1. |
+
+Each row uses its own baseline. The changes overlap, so their savings cannot be added.
+
+### What we tried and set aside
+
+| Experiment | Why we held off |
+| --- | --- |
+| [Custom Metal rotary kernel](#deeper-mps-experiments-with-fast-stage-2-reconstruction) | About 1.18 s beyond the two shipped changes in a 16-frame comparison. It adds platform-specific code. |
+| [Dense attention masks](#deeper-mps-experiments-with-fast-stage-2-reconstruction) | Faster, but the largest alpha difference reached 0.117 on a 0–1 scale. |
+| [Skip random weight initialization](#pytorch-071-startup-probes-on-apple-m1-pro--16-gb) | Saved about 2 s at startup. Coverage of checkpoint parameters and buffers still needs verification. |
+| [Load during baking](#pytorch-071-startup-probes-on-apple-m1-pro--16-gb) | The three-frame input bake took 1.13 s. That caps the saving on this scene. |
+| [Update PyTorch](#isolated-pytorch-comparison) | No consistent speedup. Some alpha values changed by more than 0.50. |
+| [Add EXR writers](#mps-inference-and-parallel-exr-writing) | Only 0.39 s saved in the backend because most writing already overlaps inference. |
+| [Larger Stage 2 batches](#mps-stage-2-batch-size) or [fewer Stage 1 predictions](#mps-optimization-experiments-for-063) | Larger Stage 2 batches gave inconsistent results. Skipping predictions saved 1.26 s in Single Frame and almost nothing in Four Frames. |
+| [GPU resizing](#mps-area-resize) or [cached input views](#mps-fork-verification) | GPU resizing tied the existing code at best. Cached views used 180 MiB for a 1.10 s difference in one run. |
+
+## Output verification
+
+| 0.7.2 check against the previous backend | Result |
+| --- | --- |
+| Standard 720p clip, 16 frames | All EXRs matched, including both runs with Keep Model Loaded enabled. |
+| Table, portrait and bright motion blur, 9 more frames | All EXRs matched. The bright clip used amplified SDR footage. |
+| Two overlapping four-frame windows, stride 2 | All 6 EXRs matched with standard reconstruction. |
+| Automatic on the same six frames | Both versions selected Single Frame, warned about available memory and finished with identical EXRs. |
+
+The six-frame checks used a 640 × 360 input padded to 640 × 384 with no hint. The release also passed 54 backend tests and 20 Blender regression checks. Tests ran on Apple Silicon. Windows CUDA inference and performance on other Apple GPU generations remain unverified.
+
+### Release settings
+
+- **Hardware and software** — M1 Pro, 16 GB unified memory, Blender 5.3.0, Python 3.12.16 and PyTorch 2.9.1 on MPS. Backends were `4168bc2` for 0.7.1 and `416c342` for 0.7.2.
+- **Input** — Scene compositor, frames 17–32 of `pink-outfit-720p.mp4`, 25 fps, 1280 × 720 padded to 1280 × 768. No alpha hint or garbage mask.
+- **Inference** — Single Frame, stride 1, optimized BF16, Larger Batches and Fast Stage 2 Reconstruction. Native attention was off. Despill was 0.5 in Blender and off in the backend.
+- **Output** — One ZIP half-float RGBA EXR per frame. SHA-256 comparisons cover the entire file.
+- **Separate backend check** — The standalone 0.7.2 backend took 53.15 s from launch to exit with a 5.58 GiB peak in one run. This excludes the Blender input bake and result loading.
+
+## How to reproduce the measurements
+
+### Standard test for future runs
+
+1. Use source frames 17–32 of `test-footage/pink-outfit-720p.mp4`, counting the first source frame as 1. Bake in the Blender scene compositor at 1280 × 720 and 100% scale. Keep the source placement, frame rate, and render settings the same. Leave the alpha hint and garbage mask disconnected and set despill strength to 0.5.
+2. Use single-frame Stage 1 with a stride of one for the baseline. To test four-frame time awareness, repeat the run with a four-frame window and stride of two. To test native MPSGraph attention, repeat the same MPS configuration with the kernel enabled and keep the batch sizes fixed.
+3. Turn off **Keep Model Loaded** for this test. Run one warm-up and three measured bakes per configuration, with a fresh output cache for each bake. Time **Analyze** from click to result available. If measuring backend time separately, record the interval explicitly. Record the median, seconds per frame, peak backend process memory if sampled, and the Blender and backend versions.
+4. Record the padded model dimensions, precision, and output files. The stock builds write different formats and passes, so their **Analyze** times compare the full Blender workflows. For an inference-only comparison, use timings that exclude model loading and output encoding on both runs.
+
+### Measuring model reuse
+
+Run paired analyses separately from the fresh-process benchmark. Enable **Keep Model Loaded** and start with an unloaded model. Use the same input and settings with fresh job directories. After the first successful result, leave the worker running. Verify that the process ID stays the same and that the second log contains `Reusing loaded CorridorKey model`. Compare output hashes before interpreting the timings.
+
+For the phase breakdown, record elapsed time at submission to the worker, then at the first occurrence of each log marker in order. Subtract adjacent timestamps, starting at Analyze and ending when Blender publishes the result.
+
+| Marker | Work starting at this point |
+| --- | --- |
+| Worker submission | Startup or reuse, model preparation and input probing |
+| `RVM continuous prepass` | Motion features |
+| `frozen VFM prepass` | Foundation features and transfer to Stage 1 |
+| `Hann stage1` | Temporal windows |
+| Final `window` message | Stage 2 and output in low-memory mode |
+| `wrote 1 output` | Worker cleanup and result loading in Blender |
+
+This split applies to the low-memory path. Other memory profiles may interleave the two network stages.
+
+## Experiment notes
+
+Expand a topic for the original run times, configurations and image comparisons. Unless stated otherwise, these are backend or component tests on the 16 GB M1 Pro. [Back to the release comparison](#what-changed-in-072).
+
+### Deeper MPS experiments with Fast Stage 2 Reconstruction
+
+<details>
+<summary>Compare the two shipped optimizations with the three-change prototype</summary>
+
+**Prototype including the experimental shader** — The three changes together saved 8.17 s (13.8%) on 16 frames. All 16 EXRs in both prototype runs matched the first baseline run by SHA-256. These were isolated experiments against `4168bc2`. Version 0.7.2 includes cached indices and FP32 projections. The Metal rotary kernel was experimental.
+
+Blender-baked linear inputs from the standard 720p clip, frames 17–32, padded to 1280 × 768. Apple M1 Pro with 16 GB, Python 3.12.16, PyTorch 2.9.1 on MPS, backend `4168bc2`. Single Frame with stride 1, Larger Batches, optimized BF16, Fast Stage 2 Reconstruction, Stage 2 batch size 1, native attention off, no hint, no backend despill. One ZIP half-float RGBA EXR per frame.
+
+| Fresh backend process | Run times | Mean total | Mean Stage 1 | Mean Stage 2 and export | Peak footprint |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 59.49, 59.37 s | 59.43 s | 14.98 s | 25.59 s | 5.58 GiB |
+| Cached window indices, FP32 projections and Metal rotary kernel | 51.23, 51.29 s | 51.26 s | 12.14 s | 20.49 s | 5.58 GiB |
+
+Run order was baseline, prototype, prototype, baseline. Total time spans process launch through exit, including model loading. It excludes Blender baking and result loading. Stage 1 runs from the Hann log line to the last window message. Stage 2 includes transfers and writing through the output completion message. Peak footprint is the higher macOS `time -l` reading per configuration. Two runs per configuration on one Mac give a useful estimate for this clip. They cannot establish the same speedup or memory use on other hardware.
+
+A separate 16-frame run with only the cached indices and FP32 projections took **52.44 s** with a 5.58 GiB peak. All 16 EXRs matched. That is about 11.8% faster than the baseline mean. The 1.18 s difference from the three-change mean is a single comparison.
+
+#### Additional output checks
+
+Both prototypes matched all nine additional EXRs by SHA-256, bringing the total to 25 distinct tested frames per prototype. Decoded alpha and linear RGB were finite and identical. The bright input used upscaled SDR footage with 4× linear gain. The table clip exercised one four-frame window. The [0.7.2 verification](#what-changed-in-072) also covered overlapping windows.
+
+| Clip and padded canvas | Time awareness | Baseline | Indices + FP32 | Also Metal rotary |
+| --- | --- | ---: | ---: | ---: |
+| Woman at table, 4 frames, 640 × 384 | Four Frames, stride 2 | 5.56 s | 5.58 s | 4.87 s |
+| Portrait, 3 frames, 768 × 1280 | Single Frame | 10.29 s | 8.95 s | 9.25 s |
+| Bright motion blur, 2 frames, 1920 × 1152 | Single Frame | 18.29 s | 16.26 s | 15.13 s |
+
+Each row used one pass per configuration in the order shown, with the model already loaded. These timings include feature extraction, both stages, export and returning the model to CPU. The smaller clip showed no measurable benefit from the simpler prototype in this check. Use these runs primarily to assess output compatibility.
+
+#### Where the remaining network time went
+
+I timed four 720p frames after one warm-up, synchronizing Metal around nested calls. The table shows exclusive time per frame in milliseconds. Each operation is counted once. Smaller categories are omitted. Synchronizing hundreds of calls adds overhead, particularly in Stage 1. Use these numbers to locate expensive operations and the separate process measurements above to judge the actual saving.
+
+| Operation | Stage 1 | Stage 2 |
+| --- | ---: | ---: |
+| Linear projections, including attention and feed-forward layers | 323 | 658 |
+| Scaled dot-product attention | 176 | 328 |
+| RMS normalization | 192 | 137 |
+| Rotary position encoding | 150 | 62 |
+| Shifted window grouping, excluding attention itself | 121 | 166 |
+| Fast output reconstruction | — | 19 |
+
+Most Stage 2 projection time went to the feed-forward layers (414 ms per frame) and the combined query, key and value projection (167 ms). The fast output head is now comparatively cheap. The profile covers the two network forwards only and excludes feature extraction, model loading and export.
+
+#### Which changes helped
+
+- **Large linear layers.** Keep BF16 weights and round inputs to BF16 as before. Temporarily expand both to FP32 for the matrix multiplication and bias addition, then round the output back to BF16. On this M1 Pro that was faster than BF16 execution despite the conversions. The prototype applied this to Stage 1 and Stage 2 linear layers with at least 512 input tokens and 500,000 weights. These thresholds need testing on other chips and larger frames.
+- **Shifted windows.** Cache the integer index tensors on Metal using a bounded cache of 256 entries. When every window is complete, bypass gathering and scattering. Partial windows still use the same token groups. Only the indices are reused across frames.
+- **Rotary position encoding.** A custom Metal kernel combines the interleaved multiplies, adds and output packing. It rounds intermediate products to BF16 to preserve the original arithmetic. The prototype falls back to PyTorch for unsupported layouts.
+
+The following trials on the first four frames of the same input ran twice each, reversing the order on the second pass. Timings are means in seconds. The model was already loaded. Total time includes input probing, feature extraction, network execution, EXR writing and returning the model to CPU. Stage timings cover only synchronized network forwards. All four ZIP half-float EXRs matched the reference by SHA-256 on both passes for every row.
+
+| Change | Stage 1 | Stage 2 | Total | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 3.31 | 5.88 | 13.39 | — |
+| Cached window indices | 2.82 | 5.36 | 12.46 | 6.9% |
+| Also use FP32 for large linear layers | 2.77 | 4.53 | 10.95 | 18.2% |
+| Also use the Metal rotary kernel | 2.67 | 4.37 | 10.71 | 20.0% |
+
+The kernel contributed about 0.24 s over four frames. The first two changes captured about 91% of the observed saving without a new shader. In a separate pair, FP32 projections alone reduced mean warm backend time from 13.66 to 12.66 s with matching output.
+
+#### What changed the image
+
+A dense boolean mask let each shifted window run as one attention operation. In a separate four-frame test the mean warm backend time fell from 13.66 to 11.92 s, but every output changed. Across 3,686,400 alpha samples, 15,739 differed by more than 0.01 and the largest difference was 0.117. Adding FP32 projections reduced the mean to 11.20 s with the same discrepancies. Prefer the cached indices for preserving previous results.
+
+In a separate Stage 2 replay on identical RGB and Stage 1 features, median forward time fell from 1.441 to 1.272 s with FP32 projections alone. All five raw prediction tensors matched exactly. Dense masks plus FP32 took 1.125 s and changed the predictions. These medians exclude the first frame and alternate the order over the next four. Output comparisons after both stages matter because small Stage 1 differences can grow during refinement.
+
+</details>
+
+### MPS model loading
+
+<details>
+<summary>Separate model construction, BF16 conversion and worker startup</summary>
+
+On the 16 GB M1 Pro, the PyTorch 2.9.1 runtime used by 0.6.5 and 0.6.6 took a median **11.11 s** to load the model and **12.15 s** from process launch through initial device setup. The loading interval includes checkpoint access, model construction, loading the foundation models and MPS preparation. Preparation, including BF16 conversion, accounted for 2.89 s of that interval.
+
+The isolated test launched a new Python process each time using the downloaded weights, optimized BF16 and Fast Stage 2 Reconstruction. After a 15.05 s warm-up, total times were 12.49, 12.15 and 11.82 s. Metal was synchronized after model loading and low-memory device setup. No frames were processed, so resolution and temporal settings do not apply. This excludes Blender baking, input probing and inference. [The paired Blender runs](#one-analysis-from-click-to-result) measure the effect of reuse. Idle memory still needs a dedicated measurement.
+
+</details>
+
+### PyTorch 0.7.1 startup probes on Apple M1 Pro · 16 GB
+
+<details>
+<summary>Compare model reuse, skipped initialization and overlapping startup</summary>
+
+Blender 5.3.0, Python 3.12.16, managed backend `4168bc2`, MPS BF16, native attention and fast reconstruction off. These short probes measure startup costs. Use the [standard benchmark](#standard-blender-benchmark) for 16-frame comparisons.
+
+- **Keep Model Loaded** with PyTorch 2.9.1. A single 320 × 180 scene frame (384 × 256 model canvas, window and stride 1, standard batches, PNG) took 18.69 s cold and 5.45 s on repeat from Analyze through publication. The worker portion fell from 17.42 s to 3.57 s. Cold, warm and post-cancellation runs produced identical PNG bytes. One pair, with no hint.
+- **Initialization experiment** with PyTorch 2.9.1. Skipping Linear and Conv2d parameter resets in the two checkpoint-backed stages reduced their combined construction time from 2.40 s to 0.28 s. Full model loading took 9.00 s versus 10.30–12.17 s normally. The four EXRs matched byte for byte. This isolated prototype needs coverage of all parameter and buffer initialization before shipping.
+- **Overlapping startup** with PyTorch 2.9.1. A separate three-frame 1280 × 720 scene bake plus cold model startup (window and stride 1, no inference) took 15.51 s sequentially and 11.96 s concurrently. The sequential bake itself took only 1.13 s, which caps the time overlap alone could save here. Load variability accounts for part of the gap. Defer until testing heavier composites and peak memory.
+
+</details>
+
+### Isolated PyTorch comparison
+
+<details>
+<summary>Compare PyTorch 2.9.1, 2.12.1 and 2.14.1</summary>
+
+Four 1280 × 720 linear EXRs at 25 fps (1280 × 768 model canvas), window and stride 1, Larger Batches, no hint, half-float EXR cutout. Same input for the initialization experiment. Times include launching a fresh Python process through exit, excluding Blender. Both runs per version used fresh processes. First imports of isolated packages added variable overhead.
+
+| PyTorch / torchvision | First | Second | Mean absolute alpha difference vs 2.9.1 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| 2.9.1 / 0.24.1 | 31.20 s | 31.48 s | 0 | 0 |
+| 2.12.1 / 0.27.1 | 36.41 s | 29.81 s | 0.00111 | 0.509 |
+| 2.14.1 / 0.29.1 | 42.70 s | 31.03 s | 0.00108 | 0.516 |
+
+Both newer versions changed some matte pixels substantially. Two runs per version give insufficient evidence of an overall speedup to justify changing the managed runtime.
+
+</details>
+
 ### Stage 2 profile with live despill
+
+<details>
+<summary>Inspect network time, attention, the output head and EXR writer overlap</summary>
 
 The 0.6.1 PyTorch CLI configuration used the [MPS fork](https://github.com/31samu/CorridorKey2.0/tree/07d531d60252c963fa7c3a42c03ccfb7dd5b9da6) with PyTorch 2.9.1, optimized BF16, Larger Batches, low VRAM, Single Frame (stride 1) and a Stage 2 batch size of one. The 16 linear EXRs came from the standard 720p Blender test, padded to 1280 × 768. Native attention, hints, backend despill and temporary view caching were off. The backend wrote ZIP-compressed half-float cutout and foreground EXRs. Blender baking, playback and live despill were outside the timings.
 
@@ -90,27 +342,16 @@ A second pass synchronized each block and its main submodules. A third also sync
 | Remaining work including patch inputs, normalization and residuals | 1.81 s | 1.61 s |
 | **Network total** | **36.78 s** | **36.44 s** |
 
-The largest single operation was the final 32 × 32 transposed convolution with stride 16. It converts 1,280 feature channels at 48 × 80 into four channels at 768 × 1280. A useful first experiment would compare that operation with a matrix projection followed by summing overlapping patches. Check alpha and foreground separately because accumulation order can affect the result.
+The largest single operation was the final 32 × 32 transposed convolution with stride 16. It converts 1,280 feature channels at 48 × 80 into four channels at 768 × 1280. This led to [Fast Stage 2 Reconstruction](#fast-stage-2-reconstruction), which projects and sums overlapping patches. Changing the accumulation order affected alpha and foreground differently.
 
 In the detailed pass, the 2,400 scaled dot-product attention calls took 5.18 s, including 3.53 s for full spatial attention. Windowed Swin attention took 8.15 s in the block pass. Its window preparation, grouping and reassembly deserve separate timing before changing batch sizes. Generating rotary position tables took only 0.19 s, which limits the potential gain from caching those tables in Stage 2 on this clip.
 
-### Output storage with live despill
-
-With backend despill set to zero, the cutout’s RGB matched the raw foreground exactly in every pixel of all 16 frames. PyTorch 0.6.3 uses one RGBA sequence for both outputs. In a separate Blender 5.3 test on a saved 320 × 180 bake, I loaded the same EXR as two image data-blocks using Straight and None alpha modes. The rendered green and blue despill results, matte and raw foreground were pixel-identical to the two-file setup. PyTorch 0.6.1 and 0.6.2 wrote both sequences.
-
-This isolated OpenCV test used the preloaded output frames from the profile above. Each row shows the median of three passes over 16 frames at 1280 × 720. One worker wrote each sequence, with two sequences written concurrently. Reads were sequential with a warm filesystem cache. PNG timing includes conversion between linear float and unsigned 16-bit samples. These times exclude model execution and Blender and cannot be subtracted from Analyze time.
-
-| Output format | Size | Write | Read | Preserves half-float values |
-| --- | ---: | ---: | ---: | --- |
-| Previous ZIP EXR, RGBA + RGB | 102.79 MiB | 6.70 s | 1.08 s | Yes |
-| ZIP EXR, alpha + RGB | 52.71 MiB | 6.03 s | 0.60 s | Yes |
-| ZIP EXR, RGBA only | 53.60 MiB | 6.80 s | 0.58 s | Yes |
-| Uncompressed EXR, RGBA only | 112.68 MiB | 0.32 s | 0.08 s | Yes |
-| Linear 16-bit PNG, RGBA only, compression level 1 | 45.72 MiB | 2.10 s | 0.57 s | No |
-
-One ZIP EXR per frame saved 47.9% of output space. Including the 62.38 MiB input copies, total frame storage fell from 165.17 to 115.98 MiB (29.8%). The PNG saved another 7.88 MiB, but 29.4% of pixels had at least one raw RGB component outside 0–1. Values ranged from −0.0116 to 2.4434. A direct linear PNG conversion clipped those values, including some in transparent regions. The percentage describes raw pixels, not visible image differences.
+</details>
 
 ### Fast Stage 2 Reconstruction
+
+<details>
+<summary>Review rounding changes, bright highlights and alternate resolutions</summary>
 
 PyTorch 0.6.4 offers [Fast Stage 2 Reconstruction](https://github.com/31samu/CorridorKey2.0/commit/4168bc213ac0ec546255decf82c0d307a7b7c898) as an opt-in setting for the managed MPS backend. The final layer projects and combines overlapping patches in FP32, then rounds the sum to BF16 before adding the bias. Processing bands of up to 4,096 tokens keeps each projected band around 64 MiB or less at the tested sizes.
 
@@ -132,9 +373,14 @@ Mean backend time fell 6.3% and the final interval fell 20.8%. Both repeats with
 
 The last three checks used the same Stage 1 features for both paths and compared decoded half-float outputs. The table shot used Four Frames, stride 2 and a Stage 2 batch of two. The other shots used Single Frame. The bright test used amplified SDR footage to exercise values above one. Keep the standard setting when matching previous results or preserving exact highlight values matters.
 
+</details>
+
 ### MPS optimization experiments for 0.6.3
 
-These experiments used temporary copies of [the inference code at a2c60fa](https://github.com/31samu/CorridorKey2.0/tree/a2c60fa0f10e97a14b705fdae4d0c5744418c5a5) on the 16 GB M1 Pro. The packaged extension includes the single-sequence cache change. The experimental model changes below remain separate.
+<details>
+<summary>Compare projection, attention batching and skipped Stage 1 predictions</summary>
+
+These experiments used temporary copies of [the inference code at a2c60fa](https://github.com/31samu/CorridorKey2.0/tree/a2c60fa0f10e97a14b705fdae4d0c5744418c5a5) on the 16 GB M1 Pro. The packaged extension includes the single-sequence cache change. A revised version of the reconstruction experiment shipped in 0.6.4. The other model experiments below stayed separate.
 
 Each process ran PyTorch 2.9.1 with optimized BF16, Larger Batches, native attention off, low VRAM, Single Frame (stride 1), Stage 2 batch size one and no hints. The 16 standard 720p frames were padded to 1280 × 768. Each run wrote one ZIP half-float RGBA EXR per frame with zero backend despill. I tested four configurations in the order shown, then repeated them in reverse order. No warm-ups were discarded. Backend time includes launch, model loading, output and exit. Stage 1 spans the first Hann log line to the last window message. The final interval covers model transfer, Stage 2 and output completion.
 
@@ -145,7 +391,7 @@ Each process ran PyTorch 2.9.1 with optimized BF16, Larger Batches, native atten
 | Larger Stage 2 attention batches | 68.53, 71.58 | 15.16 s | 35.77 s | All files identical |
 | Skip unused Stage 1 heads | 69.13, 72.38 | 14.12 s | 37.35 s | All files identical |
 
-**Reconstruction.** Replacing the final transposed convolution with a float32 projection of BF16 inputs and weights, followed by summing four overlapping patch contributions, saved 9.89 s in the final interval. Average backend time fell by 15%. Across both runs, mean absolute alpha error was 0.000134 and the maximum was 0.00391. Raw linear RGB channel differences averaged 0.000222, with a maximum of 0.0742 and 0.00777% over 0.01. The two trials agreed with each other. Check more footage, HDR, higher resolutions and alternative accumulation orders before offering this path.
+**Reconstruction.** Replacing the final transposed convolution with a float32 projection of BF16 inputs and weights, followed by summing four overlapping patch contributions, saved 9.89 s in the final interval. Average backend time fell by 15%. Across both runs, mean absolute alpha error was 0.000134 and the maximum was 0.00391. Raw linear RGB channel differences averaged 0.000222, with a maximum of 0.0742 and 0.00777% over 0.01. The two trials agreed with each other. The [follow-up tests](#fast-stage-2-reconstruction) cover additional footage, higher resolutions and revised rounding.
 
 **Attention.** Increasing the Swin window batch from 4 to 16 and the CSwin strip batch from 4 to 32 saved about 2 s in the final interval on average. A separate synchronized check on identical inputs alternated execution order, discarded frame one and took the median of the next four frames. The six Swin calls together went from 660 to 657 ms per frame and the two CSwin calls from 113 to 132 ms. The direct timings varied considerably. A further single run grouping shifted regions by token count and gathering flattened indices matched all 16 files but took 125.65 s. The unchanged stages alone took 64.37 s through the final Stage 1 window, so that run cannot isolate the effect of grouping. There is no consistent case for a larger default batch on this machine.
 
@@ -153,7 +399,12 @@ Each process ran PyTorch 2.9.1 with optimized BF16, Larger Batches, native atten
 
 **Four Frames check.** With stride two and seven overlapping windows, I kept auxiliary alpha for only the two frames reused by the next window, omitted it on the last window and skipped the bottleneck head. The reference and modified runs produced identical SHA-256 hashes for all 16 EXRs. Stage 1 took 28.21 and 28.20 s respectively. Backend times were 104.45 and 105.32 s. One run per setting showed no meaningful saving. These runs took place in a slower session, so compare only within this pair.
 
+</details>
+
 ### MPS Stage 2 batch size
+
+<details>
+<summary>Compare one and two frames per Stage 2 batch</summary>
 
 One run per setting on the M1 Pro with PyTorch 2.9.1 and the 0.6.0 fork used the same 16 scene-linear 720p inputs padded to 1280 × 768. Stage 1 used Single Frame, stride 1 and Larger Batches. Optimized BF16 was on, native attention and frame caching were off, and despill was 0.5. Backend time includes loading through process exit. The last interval runs from the final Stage 1 window log to completion of both half-float EXR outputs. It includes model transfers, refinement and writing.
 
@@ -162,9 +413,14 @@ One run per setting on the M1 Pro with PyTorch 2.9.1 and the 0.6.0 fork used the
 | 1 | 68.70 s | 35.46 s | 5.59 GiB |
 | 2 | 69.75 s | 36.19 s | 5.58 GiB |
 
-The 32 EXR files matched by SHA-256. This spot check showed no clear benefit from larger batches. Profiling Stage 2 separately from transfers and export would help identify the next optimization.
+The 32 EXR files matched by SHA-256. This spot check showed no clear benefit from larger batches. The [subsequent Stage 2 profile](#where-stage-2-time-went) separated network execution from transfers and export.
+
+</details>
 
 ### MPS area resize
+
+<details>
+<summary>Compare CPU and GPU resizing at 720p and 1080p</summary>
 
 The MoGe input uses a non-integer reduction. I tested the separable GPU approach from [PR #10](https://github.com/nikopueringer/CorridorKey2.0/pull/10) against the fork’s CPU area resize with transfers back to MPS. Each sample resized a single synthetic BF16 RGB frame on PyTorch 2.9.1. Times are synchronized medians of 20 calls after three warm-ups. No temporal model or file I/O was involved.
 
@@ -175,7 +431,33 @@ The MoGe input uses a non-integer reduction. I tested the separable GPU approach
 
 Both GPU variants changed the resized input by up to 0.00391. These measurements favor keeping the current implementation on the M1 Pro.
 
+</details>
+
+### Output storage with live despill
+
+<details>
+<summary>Compare compressed EXR, uncompressed EXR and 16-bit PNG</summary>
+
+With backend despill set to zero, the cutout’s RGB matched the raw foreground exactly in every pixel of all 16 frames. PyTorch 0.6.3 uses one RGBA sequence for both outputs. In a separate Blender 5.3 test on a saved 320 × 180 bake, I loaded the same EXR as two image data-blocks using Straight and None alpha modes. The rendered green and blue despill results, matte and raw foreground were pixel-identical to the two-file setup. PyTorch 0.6.1 and 0.6.2 wrote both sequences.
+
+This isolated OpenCV test used the preloaded output frames from the [Stage 2 profile](#stage-2-profile-with-live-despill). Each row shows the median of three passes over 16 frames at 1280 × 720. One worker wrote each sequence, with two sequences written concurrently. Reads were sequential with a warm filesystem cache. PNG timing includes conversion between linear float and unsigned 16-bit samples. These times exclude model execution and Blender and cannot be subtracted from Analyze time.
+
+| Output format | Size | Write | Read | Preserves half-float values |
+| --- | ---: | ---: | ---: | --- |
+| Previous ZIP EXR, RGBA + RGB | 102.79 MiB | 6.70 s | 1.08 s | Yes |
+| ZIP EXR, alpha + RGB | 52.71 MiB | 6.03 s | 0.60 s | Yes |
+| ZIP EXR, RGBA only | 53.60 MiB | 6.80 s | 0.58 s | Yes |
+| Uncompressed EXR, RGBA only | 112.68 MiB | 0.32 s | 0.08 s | Yes |
+| Linear 16-bit PNG, RGBA only, compression level 1 | 45.72 MiB | 2.10 s | 0.57 s | No |
+
+One ZIP EXR per frame saved 47.9% of output space. Including the 62.38 MiB input copies, total frame storage fell from 165.17 to 115.98 MiB (29.8%). The PNG saved another 7.88 MiB, but 29.4% of pixels had at least one raw RGB component outside 0–1. Values ranged from −0.0116 to 2.4434. A direct linear PNG conversion clipped those values, including some in transparent regions. The percentage describes raw pixels, not visible image differences.
+
+</details>
+
 ### MPS inference and parallel EXR writing
+
+<details>
+<summary>Compare inference changes and writer thread counts</summary>
 
 On the M1 Pro, the inference prototype reduced median backend time by 18.2% and peak process footprint by 1.38 GiB. Adding a second EXR worker per output saved another 0.39 s at the median (0.6%). That difference was smaller than the variation between runs. All 32 files in each measured run matched the baseline warm-up byte for byte by SHA-256.
 
@@ -200,7 +482,12 @@ The isolated prototype adapted parts of [CorridorKey PR #18](https://github.com/
 
 These medians cover opening both writers through completion of all writes, with one warm-up and three timed runs per configuration. Files matched across worker counts. The UHD test measured encoding of resized frames only. The stock backend already writes each output on a separate thread while inference runs, so these isolated savings cannot be subtracted from the backend times above.
 
+</details>
+
 ### MPS fork verification
+
+<details>
+<summary>Check fast loading, BF16, temporary disk caching and alpha hints</summary>
 
 The `31samu/CorridorKey2.0` changes in `07d531d` use direct checkpoint assignment in place of the prototype's initialization override. These are single verification runs on the 16 GB M1 Pro with PyTorch 2.9.1. Use them to check compatibility and approximate costs. They do not establish repeatable speedups.
 
@@ -212,7 +499,12 @@ The `31samu/CorridorKey2.0` changes in `07d531d` use direct checkpoint assignmen
 
 Each process ran from launch to exit on the same 16 linear 1280 × 720 frames as the prototype (1280 × 768 padded), including model loading and both half-float EXR outputs. Manual windows used Larger Batches. Automatic warned about available memory in both runs and completed. The hint came from the first baseline cutout's alpha. Each fork run matched all 32 corresponding installed-backend files by SHA-256. Peak process footprint for Single Frame fell from 7.36 GiB to 5.58 GiB with BF16. The 512 MiB cache budget allowed 180 MiB of temporary views. Native MPSGraph attention was off.
 
+</details>
+
 ### Earlier measurements
+
+<details>
+<summary>Review early MLX command-line and MPS scene and strip runs</summary>
 
 | Build and workflow | Working canvas | Time awareness in Stage 1 | Frames | Total time | Time per frame | Peak process memory |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -230,9 +522,4 @@ Single-frame windows advance one frame at a time. Four-frame windows advance two
 - **MLX CLI.** Median of three runs after one warm-up. Both profiles used mixed FP16, custom MLX kernels, and single-frame Stage 2. The model sizes after padding were 1280 × 768 and 1536 × 1024. For the larger run, the 1280 × 720 source was upscaled to 1536 × 864 and fitted inside the larger canvas. Timing starts at decoding and ends after export and scratch cleanup. Blender plate baking and model loading are outside that interval. Each run wrote three 16-bit PNG sequences for cutout, despilled foreground, and raw foreground. Peak memory is the highest process footprint sampled every 20 ms across the three measured runs.
 - **MPS Blender Analyze.** PyTorch 2.9.1 on MPS padded the working canvas to 256 × 256. Timing includes plate baking, model loading, inference, EXR export, and loading the output back into Blender. Both runs wrote cutout and raw foreground. The Sequencer run also fitted the strip, restored its original dimensions after keying, and used a first-frame alpha hint.
 
-### Standard test for future runs
-
-1. Use source frames 17–32 of `test-footage/pink-outfit-720p.mp4`, counting the first source frame as 1. Bake in the Blender scene compositor at 1280 × 720 and 100% scale. Keep the source placement, frame rate, and render settings the same. Leave the alpha hint and garbage mask disconnected and set despill strength to 0.5.
-2. Use single-frame Stage 1 with a stride of one for the baseline. To test four-frame time awareness, repeat the run with a four-frame window and stride of two. To test native MPSGraph attention, repeat the same MPS configuration with the kernel enabled and keep the batch sizes fixed.
-3. Run one warm-up and three measured bakes per configuration, with a fresh output cache for each bake. Time **Analyze** from click to result available. If measuring backend time separately, record the interval explicitly. Record the median, seconds per frame, peak backend process memory if sampled, and the Blender and backend versions.
-4. Record the padded model dimensions, precision, and output files. The stock builds write different formats and passes, so their **Analyze** times compare the full Blender workflows. For an inference-only comparison, use timings that exclude model loading and output encoding on both runs.
+</details>

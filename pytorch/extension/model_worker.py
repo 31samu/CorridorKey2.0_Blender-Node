@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Private stdin protocol for the pinned PyTorch CLI. EOF releases the model."""
+
+import gc
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
+
+
+class ModelLoader:
+    """Cache weights only. The CLI still rebuilds all clip and writer settings."""
+
+    def __init__(self, load):
+        self.load = load
+        self.model = None
+
+    def __call__(self, paths, **options):
+        if self.model is None:
+            self.model = self.load(paths, **options)
+        else:
+            # The pinned backend adds these attributes only for low-memory
+            # profiles. Auto may select an unrestricted profile on the next clip.
+            for module in self.model.modules():
+                for name in ("low_vram_enc_frame_chunk", "inference_chunk_tokens",
+                             "inference_window_batch", "inference_strip_batch",
+                             "inference_query_chunk_tokens"):
+                    vars(module).pop(name, None)
+            print("Reusing loaded CorridorKey model")
+        return self.model
+
+
+def run_job(directory, argv, strip):
+    import infer
+    from corridorkey.device import empty_cache, model_device
+
+    # Adapt only the CLI's local loader binding in this isolated process.
+    if not isinstance(infer.load_model, ModelLoader):
+        infer.load_model = ModelLoader(infer.load_model)
+    sys.argv = argv
+    infer.main()
+    model = infer.load_model.model
+    model.cpu()
+    gc.collect()
+    empty_cache(model_device(model))
+    if strip:
+        from fit_bake import finish_frames
+        config = json.loads((directory / "bake.json").read_text())
+        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
+        fmt = config["cache_format"]
+        finish_frames(directory / "result", geometry, "png" if fmt == "PNG" else "exr",
+                      fmt, config["exr_dtype"], False)
+
+
+def main():
+    sys.path[:0] = [sys.argv[1], str(Path(__file__).parent)]
+    for line in sys.stdin.buffer:
+        path, argv, strip = json.loads(line)
+        directory = Path(path)
+        # Native library messages must go to the right job's log too.
+        with (directory / "analysis.log").open("ab") as log:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+        try:
+            run_job(directory, argv, strip)
+        except BaseException:
+            traceback.print_exc()
+            return 1
+        with open(os.devnull, "wb") as null:
+            os.dup2(null.fileno(), 1)
+            os.dup2(null.fileno(), 2)
+        marker = directory / "scratch" / "complete"
+        marker.parent.mkdir(exist_ok=True)
+        marker.touch()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

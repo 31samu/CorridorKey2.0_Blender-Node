@@ -53,11 +53,7 @@ def bake(config):
         effect.node_group = tree
         render.use_sequencer = False
     else:
-        tree = scene.compositing_node_group.copy()
-        scene.compositing_node_group = tree
-        for effect in scene.compositor_effects:
-            effect.enable_for_render = False
-        render.use_sequencer = False
+        raise ValueError(f"Unknown bake context: {context}")
 
     target = tree.nodes[config["node"]]
     source_node = tree.nodes[config["source_node"]]

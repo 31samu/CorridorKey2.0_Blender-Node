@@ -5,24 +5,23 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sys
 
+from . import runtime_target
+from .runtime_target import BACKEND_NAME
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND, OutputSequence
 
 LINEAR_COLOR_SPACE = "Linear Rec.709"
 PROGRESS_LINE = re.compile(rb"^ +window (\d+)/(\d+) \[", re.MULTILINE)
-USE_CUDA = sys.platform == "win32"
-BACKEND_NAME = "CUDA" if USE_CUDA else "MPS"
 
 
 def validate_runtime(python, checkout, ffmpeg):
-    if not python.is_file() or (not USE_CUDA and not os.access(python, os.X_OK)):
+    if not python.is_file() or not os.access(python, os.X_OK):
         raise ValueError(f"Choose the {BACKEND_NAME} environment's Python executable in the add-on preferences.")
     if not (checkout / "infer.py").is_file() or not (checkout / "corridorkey/runtime.py").is_file():
-        raise ValueError("Choose the upstream CorridorKey 2.0 folder containing infer.py.")
+        raise ValueError("Choose the CorridorKey 2.0 folder containing infer.py.")
     for stem in ("corridorkey_v2", "foundation_stats"):
         if not any((checkout / "weights" / f"{stem}.{suffix}").is_file() for suffix in ("safetensors", "pt")):
-            raise ValueError("Run scripts/download_weights.py in the upstream CorridorKey 2.0 folder first.")
+            raise ValueError("Run scripts/download_weights.py in the CorridorKey 2.0 folder first.")
     if not shutil.which(str(ffmpeg)):
         raise ValueError("Install FFmpeg on PATH or choose the FFmpeg executable in the add-on preferences.")
 
@@ -33,7 +32,7 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     writer_format = cache_format if native else "ZIP"
     extension = "png" if writer_format == "PNG" else "exr"
     command = [
-        str(python), "-E", "-s", "-X", "utf8", "-u", str(checkout / "infer.py"),
+        str(checkout / "infer.py"),
         "--input", config["destination"], "--output_dir", str(output),
         "--output_format", extension, "--outputs", "cutout",
         "--exr_dtype", "float" if cache_format == "PNG" else config["exr_dtype"],
@@ -43,14 +42,14 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     ]
     if writer_format == "NONE":
         command.extend(("--exr_compression", "none"))
-    if not USE_CUDA and config.get("mps_optimized"):
+    if runtime_target.is_mps() and config.get("mps_optimized"):
         command.append("--mps_bf16")  # Includes fast loading.
         if config.get("fast_reconstruction"):
             command.append("--mps_fast_reconstruction")
     if (temporal := config["time_awareness"]) != "AUTO":
         frames = int(temporal)
         command.extend(("--hann_chunk", str(frames), "--hann_stride", str(max(1, frames // 2)), "--low_vram"))
-        if not USE_CUDA:
+        if runtime_target.is_mps():
             query_tokens, swin_batch, mlp_tokens = (512, 4, 16384) if config["larger_batches"] else (128, 1, 4096)
             # A manual window bypasses upstream's automatic Metal batch limits.
             command.extend((
@@ -62,6 +61,9 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if hint := config.get("hint"):
         hint_option = "--hint_video" if hint["every_frame"] else "--hint_first_frame"
         command.extend((hint_option, hint["path"], "--hint_quality", str(hint["confidence"])))
+    if "session" in config:
+        return command
+    command = [str(python), "-E", "-s", "-X", "utf8", "-u", *command]
     strip = config["context"] == "strip"
     if strip or writer_format != cache_format:
         geometry = str(Path(config["destination"]) / "geometry.json") if strip else "-"
@@ -96,6 +98,7 @@ def preparation_message(data):
         (b"Hann stage1:", "Analyzing windows"),
         (b"frozen VFM prepass:", "Extracting features"),
         (b"RVM continuous prepass:", "Preparing motion features"),
+        (b"Reusing loaded CorridorKey model", "Reusing loaded model"),
     ):
         if marker in data:
             return f"2/3 · {label}…"

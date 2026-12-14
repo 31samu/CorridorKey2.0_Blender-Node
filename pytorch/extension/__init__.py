@@ -12,12 +12,14 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences, CompositorNodeCustomGroup, Operator
 
-from . import analysis, process_control, setup_ui, torch_backend
+from . import analysis, model_session, process_control, runtime_target, setup_ui, torch_backend
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND, SEQUENCE_NODES
-from .torch_backend import BACKEND_NAME, USE_CUDA
+from .runtime_target import BACKEND_NAME
 
 ADDON_ID = __package__
-NODE_ID = "CompositorNodeCorridorKeyMPS"
+NODE_ID = "CompositorNodeCorridorKeyPyTorch"
+LEGACY_NODE_ID = "CompositorNodeCorridorKeyMPS"
+NODE_IDS = {NODE_ID, LEGACY_NODE_ID}
 NODE_LABEL = f"CorridorKey2.0 ({BACKEND_NAME})"
 JOBS = {}
 PENDING_DELETIONS = set()
@@ -97,6 +99,24 @@ def set_start_frame(node, _context):
 
 def has_bake(node):
     return node.node_tree.nodes[KEYED_FRAMES].image is not None
+
+
+def cache_missing(node, frame):
+    # Check only the first and displayed frames, never scan a whole clip on redraw.
+    for name in SEQUENCE_NODES:
+        source = node.node_tree.nodes[name]
+        image = source.image
+        if not image or not image.filepath:
+            return True
+        path = Path(bpy.path.abspath(image.filepath, library=image.library))
+        if not path.is_file():
+            return True
+        offset = min(max(frame - source.frame_start, 0), source.frame_duration - 1)
+        if offset and (number := re.search(r"[0-9]+$", path.stem)):
+            digits = str(int(number[0]) + offset).zfill(len(number[0]))
+            if not path.with_name(path.stem[:number.start()] + digits + path.suffix).is_file():
+                return True
+    return False
 
 
 def image_path(image):
@@ -182,12 +202,33 @@ def cleanup_deleted_nodes():
         delete_unused_cache(directory, lambda level, message: print(f"CorridorKey: {message}"))
 
 
+class CorridorKeyUnloadModel(Operator):
+    bl_idname = "preferences.corridorkey_pytorch_unload_model"
+    bl_label = "Unload Model"
+    bl_description = "Free memory now. The next analysis will reload the model"
+
+    def execute(self, context):
+        model_session.unload()
+        return {"FINISHED"}
+
+
+def update_model_retention(self, context):
+    if not self.keep_model_loaded:
+        model_session.unload()
+
+
 class CorridorKeyPreferences(AddonPreferences):
     bl_idname = ADDON_ID
 
     runtime_python: StringProperty(name=f"{BACKEND_NAME} Python", subtype="FILE_PATH")
     runtime_checkout: StringProperty(name="CorridorKey 2.0 folder", subtype="DIR_PATH")
     runtime_ffmpeg: StringProperty(name="FFmpeg executable", subtype="FILE_PATH", description="Optional when FFmpeg is on PATH")
+    keep_model_loaded: BoolProperty(
+        name="Keep Model Loaded",
+        description="Speed up repeat analyses with the current managed backend. Uses several GB of RAM "
+                    "until unloaded or idle for five minutes",
+        default=False, update=update_model_retention,
+    )
     mps_optimized: BoolProperty(
         name="Optimize MPS Inference",
         description="Load weights directly and use BF16 for linear and convolution layers. "
@@ -286,7 +327,7 @@ class CorridorKeyPreferences(AddonPreferences):
         defaults = layout.box()
         defaults.label(text="Node Defaults")
         defaults.prop(self, "default_temporal")
-        if not USE_CUDA:
+        if runtime_target.is_mps():
             batches = defaults.row()
             batches.enabled = self.default_temporal != "AUTO"
             batches.prop(self, "default_larger_batches")
@@ -297,6 +338,13 @@ class CorridorKeyPreferences(AddonPreferences):
         layout.prop(self, "cache_format")
         if self.cache_format == "PNG":
             layout.label(text="PNG clips colors outside the 0–1 range.", icon="ERROR")
+        row = layout.row(align=True)
+        paths = setup_ui.managed_paths() if runtime_target.TARGET else None
+        toggle = row.row()
+        toggle.enabled = bool(paths and setup_ui.uses_fork(self, paths[1]) and setup_ui.supports_model_reuse(paths[1]))
+        toggle.prop(self, "keep_model_loaded")
+        if model_session.loaded():
+            row.operator(CorridorKeyUnloadModel.bl_idname)
         layout.prop(self, "discard_inputs")
         layout.prop(self, "delete_cache_on_clear")
         layout.prop(self, "delete_cache_on_node_delete")
@@ -305,11 +353,11 @@ class CorridorKeyPreferences(AddonPreferences):
         row.alignment = "LEFT"
         row.prop(self, "show_advanced", emboss=False, icon="TRIA_DOWN" if self.show_advanced else "TRIA_RIGHT")
         if self.show_advanced:
-            if not USE_CUDA:
+            if runtime_target.is_mps():
                 paths = setup_ui.managed_paths()
                 if paths and setup_ui.uses_fork(self, paths[1]):
                     layout.prop(self, "mps_optimized")
-                    if setup_ui.supports_reconstruction(paths[1]):
+                    if setup_ui.supports_model_reuse(paths[1]):
                         row = layout.row()
                         row.enabled = self.mps_optimized
                         row.prop(self, "fast_reconstruction")
@@ -329,7 +377,7 @@ class CorridorKeyPreferences(AddonPreferences):
 
 
 class CorridorKeyResetSettings(Operator):
-    bl_idname = "preferences.corridorkey_mps_reset_settings"
+    bl_idname = "preferences.corridorkey_pytorch_reset_settings"
     bl_label = "Reset Settings"
     bl_description = "Restore all PyTorch preferences, including custom paths. Keep existing nodes, models and bakes"
 
@@ -344,6 +392,7 @@ class CorridorKeyResetSettings(Operator):
         prefs = context.preferences.addons[ADDON_ID].preferences
         for name in CorridorKeyPreferences.__annotations__:
             prefs.property_unset(name)
+        model_session.unload()
         return {"FINISHED"}
 
 
@@ -352,8 +401,7 @@ def seed_custom_range(node, context):
         node.start_frame, node.bake_end = source_range(node, context.scene)
 
 
-class CorridorKeyNode(CompositorNodeCustomGroup):
-    bl_idname = NODE_ID
+class CorridorKeyNodeBase:
     bl_label = NODE_LABEL
 
     temporal: EnumProperty(
@@ -404,12 +452,14 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         if addon := bpy.context.preferences.addons.get(ADDON_ID):
             prefs = addon.preferences
             self.temporal = prefs.default_temporal
-            self.larger_batches = not USE_CUDA and prefs.default_larger_batches
+            self.larger_batches = runtime_target.is_mps() and prefs.default_larger_batches
             self.inputs[DESPILL_SCREEN].default_value = prefs.default_screen
             self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
             self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
             hint_frames = ALL_FRAMES if prefs.default_hint_frames == "ALL" else FIRST_FRAME
         self.inputs[HINT_FRAMES].default_value = hint_frames
+        self.inputs[DESPILL_SCREEN].hide = True
+        self.inputs[DESPILL_STRENGTH].hide = True
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.custom_range = False
         self.width = 245
@@ -443,7 +493,7 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         temporal = fields.split(factor=0.55, align=True)
         temporal.label(text="Time Awareness")
         temporal.prop(self, "temporal", text="")
-        if not USE_CUDA and self.temporal != "AUTO":
+        if runtime_target.is_mps() and self.temporal != "AUTO":
             fields.prop(self, "larger_batches")
         if baked:
             source = self.node_tree.nodes[KEYED_FRAMES]
@@ -457,19 +507,29 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             if self.custom_range:
                 fields.prop(self, "start_frame")
                 fields.prop(self, "bake_end")
+        # Both values feed the live compositor graph, even after baking.
+        screen = layout.split(factor=0.55, align=True)
+        screen.label(text=DESPILL_SCREEN)
+        screen.prop(self.inputs[DESPILL_SCREEN], "default_value", text="")
+        layout.prop(self.inputs[DESPILL_STRENGTH], "default_value", text=DESPILL_STRENGTH, slider=True)
         if job:
-            layout.operator("node.corridorkey_mps_cancel", text="Cancel").node_name = self.name
+            layout.operator("node.corridorkey_pytorch_cancel", text="Cancel").node_name = self.name
             if job.progress is None:
                 layout.label(text=job.message)
             else:
                 layout.progress(factor=job.progress, type="BAR", text=job.message)
             layout.label(text=job.timing.label())
         elif baked:
+            missing = cache_missing(self, context.scene.frame_current)
+            if missing:
+                layout.label(text="Bake files missing", icon="ERROR")
+                layout.label(text="Restore files or clear bake")
             row = layout.row(align=True)
-            row.operator("node.corridorkey_mps_clear_bake", text="Clear Bake").node_name = self.name
+            row.operator("node.corridorkey_pytorch_clear_bake", text="Clear Bake").node_name = self.name
             image = self.node_tree.nodes[KEYED_FRAMES].image
             path = Path(bpy.path.abspath(image.filepath, library=image.library))
-            draw_cache_folder(row, path.parent.parent.parent)
+            if not missing or path.parent.parent.parent.is_dir():
+                draw_cache_folder(row, path.parent.parent.parent)
         else:
             busy = bool(JOBS) and linked
             label = ANALYSIS_BUSY_MESSAGE if busy else "Analyze"
@@ -480,13 +540,22 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             row = layout.row()
             row.enabled = linked and not busy
             row.operator(
-                "node.corridorkey_mps_analyze",
+                "node.corridorkey_pytorch_analyze",
                 text=label,
             ).node_name = self.name
             if self.status and not busy:
                 layout.label(text=self.status)
             if self.last_job and not busy:
                 draw_cache_folder(layout, Path(bpy.path.abspath(self.last_job)))
+
+
+class CorridorKeyNode(CorridorKeyNodeBase, CompositorNodeCustomGroup):
+    bl_idname = NODE_ID
+
+
+# Keep saved nodes, links and bakes intact without rebuilding their node trees.
+class CorridorKeyLegacyNode(CorridorKeyNodeBase, CompositorNodeCustomGroup):
+    bl_idname = LEGACY_NODE_ID
 
 
 def draw_cache_folder(layout, directory):
@@ -799,7 +868,7 @@ def image_is_linked(node):
 
 def analysis_setting(node, name):
     if image_input_link(node, socket_name=name):
-        raise ValueError(f"Disconnect the {name} input and set it under More.")
+        raise ValueError(f"Disconnect the {name} input and set it on the node.")
     return node.inputs[name].default_value
 
 
@@ -820,7 +889,7 @@ def source_range(node, scene):
     source = link.from_node
     strip, _ = strip_compositor(scene, node.id_data)
     if strip:
-        first, last = int(strip.frame_final_start), int(strip.frame_final_end) - 1
+        first, last = strip.left_handle, strip.right_handle - 1
     else:
         visited = set()
         while source.type == "REROUTE" and source not in visited:
@@ -899,8 +968,8 @@ def analysis_inputs(node, scene, config):
     if config["context"] == "strip":
         strip = scene.sequence_editor.strips.get(config["strip"]) if scene.sequence_editor else None
         if strip:
-            links.append((strip.as_pointer(), getattr(strip, "filepath", ""), strip.frame_start,
-                          strip.frame_final_start, strip.frame_final_end))
+            links.append((strip.as_pointer(), getattr(strip, "filepath", ""), strip.content_start,
+                          strip.left_handle, strip.right_handle))
             if strip.type == "IMAGE":
                 links.append((strip.directory, tuple(item.filename for item in strip.elements)))
         else:
@@ -946,22 +1015,20 @@ def bake_config(context, node, destination, bake_size):
     if strip:
         if strip not in scene.sequence_editor.strips[:]:
             raise ValueError("Linked baking is available on top-level strips.")
-        if not strip.frame_final_start <= first <= last < strip.frame_final_end:
+        if not strip.left_handle <= first <= last < strip.right_handle:
             raise ValueError("Set Start and End Frame inside the selected strip.")
         return dict(config, context="strip", strip=strip.name, effect=modifier.name)
     config["width"], config["height"] = bake_size
     for index, effect in enumerate(scene.compositor_effects):
         if effect.node_group == tree:
             return dict(config, context="effect", effect=index)
-    if scene.compositing_node_group == tree:
-        return dict(config, context="scene")
     raise ValueError("Open the scene compositor or select the strip that uses this compositor modifier.")
 
 
 def get_node(context, name):
     tree = getattr(context.space_data, "edit_tree", None)
     node = tree.nodes.get(name) if tree else None
-    return node if node and node.bl_idname == NODE_ID else None
+    return node if node and node.bl_idname in NODE_IDS else None
 
 
 def prepare_analysis(context, node, prefs, destination):
@@ -970,27 +1037,30 @@ def prepare_analysis(context, node, prefs, destination):
     render = context.scene.render
     config = bake_config(context, node, destination, scene_size(context.scene))
     if config["context"] == "strip":
-        if USE_CUDA:
-            raise ValueError("Use the scene compositor for CUDA analysis. Sequencer strip compositing requires MPS.")
+        if not runtime_target.TARGET.supports_strips:
+            raise ValueError(f"Use the scene compositor for {BACKEND_NAME} analysis.")
         config["python"] = str(python)
     config["linear_color_space"] = torch_backend.LINEAR_COLOR_SPACE
     config["cache_format"] = prefs.cache_format
     config["exr_dtype"] = prefs.exr_dtype
     config["time_awareness"] = node.temporal
-    config["larger_batches"] = not USE_CUDA and node.temporal != "AUTO" and node.larger_batches
-    config["native_attention"] = not USE_CUDA and prefs.native_attention
+    config["larger_batches"] = runtime_target.is_mps() and node.temporal != "AUTO" and node.larger_batches
+    config["native_attention"] = runtime_target.is_mps() and prefs.native_attention
     if setup_ui.uses_fork(prefs, checkout):
-        config["mps_optimized"] = prefs.mps_optimized
-        current = setup_ui.supports_reconstruction(checkout)
-        config["native_formats"] = current or checkout.name == "backend-ed2f3b3b83be2b418ae09c962f9a3202a1d94172"
-        config["fast_reconstruction"] = current and prefs.mps_optimized and prefs.fast_reconstruction
+        supports_reuse = setup_ui.supports_model_reuse(checkout)
+        if supports_reuse and getattr(prefs, "keep_model_loaded", False):
+            config["session"] = [str(python), str(checkout)]
+        config["native_formats"] = supports_reuse or checkout.name == "backend-ed2f3b3b83be2b418ae09c962f9a3202a1d94172"
+        if runtime_target.is_mps():
+            config["mps_optimized"] = prefs.mps_optimized
+            config["fast_reconstruction"] = supports_reuse and prefs.mps_optimized and prefs.fast_reconstruction
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
     return config, command, torch_backend.output_sequences(output, config["cache_format"])
 
 
 class CorridorKeyAnalyze(Operator):
-    bl_idname = "node.corridorkey_mps_analyze"
+    bl_idname = "node.corridorkey_pytorch_analyze"
     bl_label = "Analyze with CorridorKey"
     bl_description = "Analyze the connected image and bake the keyed frames"
 
@@ -1026,6 +1096,9 @@ class CorridorKeyAnalyze(Operator):
             destination = cache_root(prefs) / uuid.uuid4().hex
             config, self.analysis_command, self.sequences = prepare_analysis(context, node, prefs, destination)
             self.native_attention = config["native_attention"]
+            self.completion = None
+            if "session" not in config:
+                model_session.unload()
             self.exported = 0
             destination.mkdir(parents=True)
             self.destination = destination
@@ -1080,8 +1153,12 @@ class CorridorKeyAnalyze(Operator):
 
     def launch(self, command):
         env = os.environ.copy()
-        if not USE_CUDA and not self.baking:
+        if runtime_target.is_mps() and not self.baking:
             env["CORRIDORKEY_MPS_NATIVE_ATTENTION"] = "1" if self.native_attention else "0"
+        if not self.baking and "session" in self.config:
+            self.process = model_session.submit(self.config, command, env, self.destination)
+            self.completion = self.destination / "scratch" / "complete"
+            return
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(
                 command, stdout=log, stderr=subprocess.STDOUT, cwd=self.destination,
@@ -1108,7 +1185,8 @@ class CorridorKeyAnalyze(Operator):
     def modal(self, context, event):
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
-        if self.process.poll() is None:
+        complete = self.completion is not None and self.completion.is_file()
+        if self.process.poll() is None and not complete:
             self.read_progress()
             return {"PASS_THROUGH"}
         if self.baking and self.process.returncode == 0 and not self.cancelled:
@@ -1128,6 +1206,10 @@ class CorridorKeyAnalyze(Operator):
             except ReferenceError:
                 pass
             return {"RUNNING_MODAL"}
+        if self.completion is not None:
+            prefs = context.preferences.addons[ADDON_ID].preferences
+            model_session.finish(self.process, complete and not self.cancelled and prefs.keep_model_loaded)
+            return self.finish(launch_failed=not complete)
         return self.finish()
 
     def read_progress(self):
@@ -1139,7 +1221,7 @@ class CorridorKeyAnalyze(Operator):
             else:
                 progress = torch_backend.read_progress(data)
                 if progress and progress[2] == progress[3]:
-                    # Older and CUDA backends write EXRs before optional conversion.
+                    # Older and custom backends write EXRs before optional conversion.
                     sequence = self.sequences[0]
                     if not self.config.get("native_formats"):
                         sequence = torch_backend.output_sequences(self.destination / "result")[0]
@@ -1204,6 +1286,7 @@ class CorridorKeyAnalyze(Operator):
 
     def cancel(self, context):
         self.request_cancel()
+        model_session.finish(self.process, False)
         try:
             self.process.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -1220,7 +1303,7 @@ class CorridorKeyAnalyze(Operator):
 
 
 class CorridorKeyCancel(Operator):
-    bl_idname = "node.corridorkey_mps_cancel"
+    bl_idname = "node.corridorkey_pytorch_cancel"
     bl_label = "Cancel CorridorKey analysis"
 
     node_name: StringProperty()
@@ -1234,7 +1317,7 @@ class CorridorKeyCancel(Operator):
 
 
 class CorridorKeyClearBake(Operator):
-    bl_idname = "node.corridorkey_mps_clear_bake"
+    bl_idname = "node.corridorkey_pytorch_clear_bake"
     bl_label = "Clear Bake"
     bl_description = "Clear this node's bake and return to the source preview. See preferences for cache deletion"
     bl_options = {"UNDO"}
@@ -1246,7 +1329,7 @@ class CorridorKeyClearBake(Operator):
         if not node or node.as_pointer() in JOBS or not has_bake(node):
             return {"CANCELLED"}
         prefs = context.preferences.addons[ADDON_ID].preferences
-        delete_cache = prefs.delete_cache_on_clear
+        delete_cache = prefs.delete_cache_on_clear and not cache_missing(node, context.scene.frame_current)
         if delete_cache and JOBS:
             self.report({"WARNING"}, ANALYSIS_BUSY_MESSAGE)
             return {"CANCELLED"}
@@ -1278,7 +1361,7 @@ def draw_keying_menu(self, context):
 
 
 CLASSES = (
-    *setup_ui.CLASSES, CorridorKeyPreferences, CorridorKeyResetSettings, CorridorKeyNode,
+    *setup_ui.CLASSES, CorridorKeyPreferences, CorridorKeyResetSettings, CorridorKeyUnloadModel, CorridorKeyNode, CorridorKeyLegacyNode,
     CorridorKeyAnalyze, CorridorKeyCancel, CorridorKeyClearBake,
 )
 
@@ -1291,7 +1374,7 @@ def restore_node_state(_filepath):
         if tree.bl_idname != "CompositorNodeTree" or not tree.is_editable:
             continue
         for node in tree.nodes:
-            if node.bl_idname != NODE_ID or not node.node_tree or not node.node_tree.is_editable:
+            if node.bl_idname not in NODE_IDS or not node.node_tree or not node.node_tree.is_editable:
                 continue
             group = node.node_tree
             if (not node.inputs.get(DESPILL_SCREEN) and node.inputs.get(DESPILL_STRENGTH)
@@ -1311,6 +1394,8 @@ def restore_node_state(_filepath):
 
 
 def register():
+    if bpy.types.Node.bl_rna_get_subclass_py(LEGACY_NODE_ID) is not None:
+        raise RuntimeError("Disable the old CorridorKey MPS extension before enabling CorridorKey PyTorch.")
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.NODE_MT_category_compositor_keying.append(draw_keying_menu)
@@ -1325,6 +1410,7 @@ def unregister():
         setup_ui.active_setup.cancel(None)
     for job in tuple(JOBS.values()):
         job.cancel(None)
+    model_session.unload()
     bpy.app.handlers.load_post.remove(restore_node_state)
     bpy.types.NODE_MT_category_compositor_keying.remove(draw_keying_menu)
     for cls in reversed(CLASSES):

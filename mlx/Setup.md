@@ -2,7 +2,7 @@
 
 From the repository root, run `blender --factory-startup --command extension build --source-dir mlx/extension --output-dir mlx`. This saves the versioned ZIP in `mlx/`. On macOS, check Finder visibility with `ls -lO mlx/*.zip`. If the ZIP is flagged `hidden`, run `chflags nohidden "mlx/<filename>.zip"` with the actual filename. After verifying the build, move older ZIPs to `../oldVersions/` and update the download links.
 
-1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.9.zip?raw=true).
+1. In Blender 5.3 or later on Apple Silicon, choose **Preferences → Get Extensions → Install from Disk** and select the [MLX ZIP](corridorkey_mlx_compositor-0.4.11.zip?raw=true).
 2. Enable **Allow Online Access** in Blender. Under **Preferences → Add-ons → CorridorKey MLX Node → Models**, click **Set Up Runtime & 720p Model**. Automatic setup requires macOS 26 or later. It downloads about 2.8 GB for the runtime and 720p Single Frame model. To install both Single Frame models in one pass, check **Also download the 1536 × 1024 model** in the setup dialog. The combined download is about 4.1 GB.
 3. In the scene compositor or a Sequencer strip’s Compositor modifier, choose **Add → Keying → CorridorKey2.0 (MLX)**. Connect the footage to **Image**, choose a model resolution and frame range, then click **Analyze**. The bake fits the source into the selected canvas without stretching it.
 
@@ -18,7 +18,7 @@ From the repository root, run `blender --factory-startup --command extension bui
 
 Before analysis, the **Image** output previews the source. Under **More → Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. The hint appears as a translucent white overlay. **Hint Frames** defaults to **First Frame**, which samples at **Start Frame**. Choose **All Frames** for an animated matte. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint. The **Garbage Mask** darkens excluded areas in the preview.
 
-**Screen** selects green or blue despill. **Despill Strength** under **More** defaults to 1.0 and affects the baked **Image** and **Despilled Foreground**. Set it to zero to skip spill removal. **More → Additional Outputs** contains Matte, Despilled Foreground, Raw Foreground, and Edges.
+**Screen** selects green or blue despill. **Despill Strength** above **Analyze** defaults to 1.0 and affects the baked **Image** and **Despilled Foreground**. Set it to zero to skip spill removal. **More → Additional Outputs** contains Matte, Despilled Foreground, Raw Foreground, and Edges.
 
 Connect **Image** to the **Foreground** input of an **Alpha Over** node, or to **Group Output → Image** to replace a Sequencer strip’s image. Click **Clear Bake** to return to the source preview and change the settings before running **Analyze** again.
 
@@ -41,6 +41,8 @@ Setup stores the runtime and models in Blender’s per-extension user folder. An
 In **Advanced**, **Delete Cache Files on Clear Bake** and **Delete Cache Files on Node Deletion** are independent and off by default. Each removes the remaining cache for that bake unless this project still uses it or the folder contains unrecognized files. Undo cannot restore deleted files. Leave these options off if other projects need the same bake.
 
 The estimate in MB or GB on **Analyze** counts uncompressed input, hint and output frames. Scene bakes use the model resolution. Strip bakes also account for native strip dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
+
+If the node reports **Bake files missing**, restore the cache to its original location or choose **Clear Bake** and then **Analyze**. The node checks each sequence’s first and displayed frames. While the warning is visible, **Clear Bake** leaves any remaining files in place.
 
 Enable **Delete Temporary Copies After Analysis** under **Advanced** to remove CorridorKey’s temporary frames and hints once analysis succeeds. Your original videos, images and keyed outputs stay intact. Failed and cancelled jobs discard temporary frames and partial results, keeping the log and job settings. After analysis, **Cache Folder** appears beside **Clear Bake**. If analysis fails, open **Cache Folder** below the status message to find `analysis.log`. After a setup failure, use **Open Failed Setup Log** in the add-on preferences.
 

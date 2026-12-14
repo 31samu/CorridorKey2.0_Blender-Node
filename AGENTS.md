@@ -12,7 +12,7 @@
 - Put release-facing usage and installation docs in `README.md` and `Setup.md` for each build. Put documentation images in `images/`.
 - Use the workspace's sibling `../test-footage/` for local clips and blend files, and `../.setup/` for temporary Blender probes and logs. Keep generated frames, analysis caches, model weights, and installed runtimes outside the repository. Saved blend files can reference analysis caches, so check before deleting caches or changing their layout.
 - Keep old versions of the extension in the workspace's sibling `../oldVersions/` for easy future reference.
-- The sibling `../corridorkey-v2-mlx/` is a local upstream reference. The add-on's MLX installer fetches a pinned backend revision. Check `setup_runtime.py` and `mlx_backend.py` before assuming that edits to the sibling copy affect the installed add-on.
+- The MLX installer fetches a pinned backend revision. Check `mlx/extension/setup_runtime.py` and `mlx/extension/mlx_backend.py` for the installed backend and model paths.
 
 ## Build and check
 

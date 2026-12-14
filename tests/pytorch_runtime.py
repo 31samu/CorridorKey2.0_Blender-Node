@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the Windows installer on any host with local fixtures and no CUDA device."""
+
+import hashlib
+from io import BytesIO
+import tarfile
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+import bpy
+
+from nodes import new_node
+
+
+def backend_archive(revision):
+    data = BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        for name in ("infer.py", "corridorkey/runtime.py", "requirements.txt"):
+            archive.addfile(tarfile.TarInfo(f"CorridorKey2.0-{revision}/{name}"))
+    return data.getvalue()
+
+
+def fixture_files(root, files):
+    for name in files:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("test")
+        path.chmod(0o755)
+
+
+def check_windows_update(addon, root):
+    runtime = addon.setup_runtime
+    windows = runtime.setup_windows
+    target = addon.runtime_target.CUDA
+    old = root / target.legacy_checkout
+    fixture_files(root, (target.python, target.ffmpeg))
+    fixture_files(old, ("infer.py", *runtime.MODEL_FILES, "vfms/cradio/C-RADIOv4-SO400M/config.json"))
+    ready = root / "ready"
+    ready.touch()
+    archive = backend_archive(runtime.BACKEND_REVISION)
+
+    def download(url, timeout):
+        assert url == runtime.BACKEND_URL
+        response = BytesIO(archive)
+        response.headers = {"Content-Length": str(len(archive))}
+        response.geturl = lambda: url
+        return response
+
+    def fail_verification(*args, **kwargs):
+        if "--help" in args:
+            raise RuntimeError("CLI failed")
+
+    with (patch.object(windows, "urlopen", download),
+          patch.object(windows, "install_dependencies") as dependencies,
+          patch.object(runtime, "run") as run):
+        with TestCase().assertRaisesRegex(OSError, "Checksum mismatch"):
+            runtime.install(root, target)
+        run.assert_not_called()
+        assert runtime.installed_paths(root, target)[1] == old
+        with patch.object(runtime, "BACKEND_HASH", hashlib.sha256(archive).hexdigest()):
+            run.side_effect = fail_verification
+            with TestCase().assertRaisesRegex(RuntimeError, "CLI failed"):
+                runtime.install(root, target)
+            assert runtime.installed_paths(root, target)[1] == old
+            run.side_effect = None
+            runtime.install(root, target)
+            checkout = runtime.backend_path(root)
+            assert runtime.installed_paths(root, target)[1] == checkout
+            assert ready.read_text() == runtime.BACKEND_REVISION
+            assert (checkout / "vfms/cradio/C-RADIOv4-SO400M/config.json").is_file()
+            assert runtime.models_present(old)
+            assert not any("--package_root" in call.args for call in run.call_args_list)
+            dependencies.assert_not_called()
+            run.reset_mock()
+            runtime.install(root, target)
+            run.assert_not_called()
+
+
+def check_targets(addon, root):
+    targets = addon.runtime_target
+    assert targets.select_target("darwin", "arm64") == targets.MPS
+    assert targets.select_target("win32", "AMD64") == targets.CUDA
+    assert targets.select_target("win32", "x86_64", "MPS") is None
+    assert targets.select_target("linux", "x86_64") is None
+    assert targets.select_target("darwin", "x86_64") is None
+    assert targets.select_target("win32", "ARM64") is None
+
+    tree, _, node = new_node(addon)
+    scene = bpy.context.scene
+    scene.compositor_effects.new("Keying").node_group = tree
+    context = SimpleNamespace(scene=scene, space_data=SimpleNamespace(node_tree=tree))
+    prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="", exr_dtype="half",
+                            native_attention=True, fast_reconstruction=True, mps_optimized=True)
+    node.temporal = "1"
+    checkout = addon.setup_runtime.backend_path(root)
+    paths = (root / "python", checkout, root / "ffmpeg")
+    with (patch.object(addon.setup_ui, "managed_paths", return_value=paths),
+          patch.object(addon.torch_backend, "validate_runtime"),
+          patch.object(targets, "TARGET", targets.CUDA)):
+        assert not addon.setup_ui.update_available()
+        for fmt in ("ZIP", "NONE", "PNG"):
+            prefs.cache_format = fmt
+            config, command, sequences = addon.prepare_analysis(context, node, prefs, root)
+            assert config["native_formats"] and not config["native_attention"]
+            assert not any(arg.startswith("--mps") or arg.endswith("fit_bake.py") for arg in command)
+            assert ("--exr_compression" in command) == (fmt == "NONE")
+            expected = "png" if fmt == "PNG" else "exr"
+            assert command[command.index("--output_format") + 1] == expected
+            assert sequences[0].extension == "." + expected
+        prefs.keep_model_loaded = True
+        config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert config["session"] == [str(paths[0]), str(checkout)]
+        assert command[0] == str(checkout / "infer.py")
+        previous = root / "backend-4168bc213ac0ec546255decf82c0d307a7b7c898"
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
+            assert addon.setup_ui.update_available()
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert config["native_formats"] and config["session"][1] == str(previous)
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], root / "ck", paths[2])):
+            assert addon.setup_ui.update_available()
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert "session" not in config
+            assert any(arg.endswith("fit_bake.py") for arg in command)
+
+
+def check_windows_install(addon, root):
+    runtime = addon.setup_runtime
+    target = addon.runtime_target.CUDA
+    windows = runtime.setup_windows
+
+    def fetch(url, archive, checksum):
+        assert (url, checksum) == (runtime.BACKEND_URL, runtime.BACKEND_HASH)
+        archive.write_bytes(backend_archive(runtime.BACKEND_REVISION))
+
+    def bootstrap(directory, target, install_packages):
+        fixture_files(directory, (target.python, target.ffmpeg))
+        install_packages(directory / target.python)
+        return directory / target.python, directory / target.ffmpeg
+
+    def simulate(*args, **kwargs):
+        if "--package_root" in args:
+            assert args[-1] == runtime.MODEL_REVISION
+            fixture_files(args[args.index("--package_root") + 1], runtime.MODEL_FILES)
+
+    with (patch.object(windows, "fetch", fetch),
+          patch.object(windows, "install_dependencies", bootstrap),
+          patch.object(runtime, "run", side_effect=simulate) as run,
+          patch.object(windows.os, "link", side_effect=OSError("Hard links unavailable"))):
+        runtime.install(root, target)
+
+    commands = [call.args for call in run.call_args_list]
+    assert any("https://download.pytorch.org/whl/cu128" in args and "torch==2.9.1+cu128" in args
+               for args in commands)
+    assert any("torch.cuda.is_available()" in str(args) for args in commands)
+    assert runtime.installed_paths(root, target)[1] == runtime.backend_path(root)
+    assert runtime.models_present(root / "models")
+
+
+def check_model_session(addon, root):
+    session = addon.model_session
+    config = dict(session=["python", str(root)], native_attention=False, time_awareness="1",
+                  larger_batches=False, context="effect")
+    with (patch.object(session.subprocess, "Popen") as launch,
+          patch.object(session.process_control, "stop") as stop):
+        process = launch.return_value
+        process.poll.return_value = None
+        try:
+            session.submit(config, ["infer.py", "--input", "first"], {}, root)
+            assert not session.loaded()
+            session.finish(process, True)
+            assert session.loaded() and bpy.app.timers.is_registered(session.expire)
+            session.submit(config, ["infer.py", "--input", "second"], {}, root)
+            assert not bpy.app.timers.is_registered(session.expire)
+            launch.assert_called_once()
+            assert b"second" in process.stdin.write.call_args.args[0]
+            session.finish(process, True)
+            config["native_attention"] = True
+            session.submit(config, ["infer.py"], {}, root)
+            assert launch.call_count == 2
+            stop.assert_called_once_with(process)
+            session.unload()  # Disabling the preference must let the running job finish.
+            assert stop.call_count == 1
+            session.finish(process, True)
+            assert stop.call_count == 2 and not session.loaded()
+            assert not bpy.app.timers.is_registered(session.expire)
+        finally:
+            session.finish(process, False)
+            session.unload()

@@ -92,6 +92,24 @@ def has_bake(node):
     return node.node_tree.nodes[KEYED_FRAMES].image is not None
 
 
+def cache_missing(node, frame):
+    # Check only the first and displayed frames, never scan a whole clip on redraw.
+    for name in SEQUENCE_NODES:
+        source = node.node_tree.nodes[name]
+        image = source.image
+        if not image or not image.filepath:
+            return True
+        path = Path(bpy.path.abspath(image.filepath, library=image.library))
+        if not path.is_file():
+            return True
+        offset = min(max(frame - source.frame_start, 0), source.frame_duration - 1)
+        if offset and (number := re.search(r"[0-9]+$", path.stem)):
+            digits = str(int(number[0]) + offset).zfill(len(number[0]))
+            if not path.with_name(path.stem[:number.start()] + digits + path.suffix).is_file():
+                return True
+    return False
+
+
 def image_path(image):
     return Path(bpy.path.abspath(image.filepath, library=image.library)).resolve()
 
@@ -301,6 +319,7 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
             self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
             self.inputs[HINT_FRAMES].default_value = ALL_FRAMES if prefs.default_hint_frames == "ALL" else FIRST_FRAME
+        self.inputs[DESPILL_STRENGTH].hide = True
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.custom_range = False
         self.width = 245
@@ -331,7 +350,7 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
         fields = layout.column()
         fields.enabled = job is None and not baked
         linked = image_is_linked(self)
-        for property_name, label in (("screen", "Screen"), ("profile", "Model resolution"), ("temporal", "Time Awareness")):
+        for property_name, label in (("profile", "Model resolution"), ("temporal", "Time Awareness")):
             field = fields.split(factor=0.52, align=True)
             field.label(text=label)
             field.prop(self, property_name, text="")
@@ -347,6 +366,10 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
             if self.custom_range:
                 fields.prop(self, "start_frame")
                 fields.prop(self, "bake_end")
+        screen = fields.split(factor=0.52, align=True)
+        screen.label(text="Screen")
+        screen.prop(self, "screen", text="")
+        fields.prop(self.inputs[DESPILL_STRENGTH], "default_value", text=DESPILL_STRENGTH, slider=True)
         if job:
             layout.operator("node.corridorkey_mlx_cancel", text="Cancel").node_name = self.name
             if job.progress is None:
@@ -355,11 +378,16 @@ class CorridorKeyNode(CompositorNodeCustomGroup):
                 layout.progress(factor=job.progress, type="BAR", text=job.message)
             layout.label(text=job.timing.label())
         elif baked:
+            missing = cache_missing(self, context.scene.frame_current)
+            if missing:
+                layout.label(text="Bake files missing", icon="ERROR")
+                layout.label(text="Restore files or clear bake")
             row = layout.row(align=True)
             row.operator("node.corridorkey_mlx_clear_bake", text="Clear Bake").node_name = self.name
             image = self.node_tree.nodes[KEYED_FRAMES].image
             path = Path(bpy.path.abspath(image.filepath, library=image.library))
-            draw_cache_folder(row, path.parent.parent.parent)
+            if not missing or path.parent.parent.parent.is_dir():
+                draw_cache_folder(row, path.parent.parent.parent)
             if self.temporal == "4" and backend.stage1_window(self.temporal, count) == 1:
                 layout.label(text="Used Single Frame")
         else:
@@ -646,7 +674,7 @@ def image_is_linked(node):
 
 def analysis_setting(node, name):
     if image_input_link(node, socket_name=name):
-        raise ValueError(f"Disconnect the {name} input and set it under More.")
+        raise ValueError(f"Disconnect the {name} input and set it on the node.")
     return node.inputs[name].default_value
 
 
@@ -667,7 +695,7 @@ def source_range(node, scene):
     source = link.from_node
     strip, _ = strip_compositor(scene, node.id_data)
     if strip:
-        first, last = int(strip.frame_final_start), int(strip.frame_final_end) - 1
+        first, last = strip.left_handle, strip.right_handle - 1
     else:
         visited = set()
         while source.type == "REROUTE" and source not in visited:
@@ -739,8 +767,8 @@ def analysis_inputs(node, scene, config):
     if config["context"] == "strip":
         strip = scene.sequence_editor.strips.get(config["strip"]) if scene.sequence_editor else None
         if strip:
-            links.append((strip.as_pointer(), getattr(strip, "filepath", ""), strip.frame_start,
-                          strip.frame_final_start, strip.frame_final_end))
+            links.append((strip.as_pointer(), getattr(strip, "filepath", ""), strip.content_start,
+                          strip.left_handle, strip.right_handle))
             if strip.type == "IMAGE":
                 links.append((strip.directory, tuple(item.filename for item in strip.elements)))
         else:
@@ -788,14 +816,12 @@ def bake_config(context, node, destination, bake_size):
     if strip:
         if strip not in scene.sequence_editor.strips[:]:
             raise ValueError("Linked baking is available on top-level strips.")
-        if not strip.frame_final_start <= first <= last < strip.frame_final_end:
+        if not strip.left_handle <= first <= last < strip.right_handle:
             raise ValueError("Set Start and End Frame inside the selected strip.")
         return dict(config, context="strip", strip=strip.name, effect=modifier.name)
     for index, effect in enumerate(scene.compositor_effects):
         if effect.node_group == tree:
             return dict(config, context="effect", effect=index)
-    if scene.compositing_node_group == tree:
-        return dict(config, context="scene")
     raise ValueError("Open the scene compositor or select the strip that uses this compositor modifier.")
 
 
@@ -1058,7 +1084,7 @@ class CorridorKeyClearBake(Operator):
         if not node or node.as_pointer() in JOBS or not has_bake(node):
             return {"CANCELLED"}
         prefs = context.preferences.addons[ADDON_ID].preferences
-        delete_cache = prefs.delete_cache_on_clear
+        delete_cache = prefs.delete_cache_on_clear and not cache_missing(node, context.scene.frame_current)
         if delete_cache and JOBS:
             self.report({"WARNING"}, ANALYSIS_BUSY_MESSAGE)
             return {"CANCELLED"}
