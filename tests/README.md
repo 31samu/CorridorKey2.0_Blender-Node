@@ -8,7 +8,7 @@ blender -b --factory-startup --python-exit-code 1 --python tests/run.py
 
 On macOS, replace `blender` with `/Applications/Blender.app/Contents/MacOS/Blender` if needed. Append `-- --render` to also bake a tiny red plate through a two-effect scene and verify the output pixels, including a matte from a saved custom group whose add-on is unavailable. This needs a working Blender render environment.
 
-Each check starts with an empty project in the background Blender process. Tests import the extension source directly and use temporary files. They need no installed add-on, models, downloads or third-party test packages. Both editions run on macOS. Windows runs PyTorch only.
+Each check starts with an empty project in the background Blender process. Tests import the extension source directly and use temporary files. They need no installed add-on, models, downloads or third-party test packages.
 
 - `nodes.py` checks new-node defaults, panel expansion, automatic and custom ranges, time estimates, independent node copies, source changes, live controls and cancellation cleanup with a simulated worker.
 - `compositor.py` checks scene effect selection, unrelated trees, strip modifiers and the optional render.

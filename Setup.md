@@ -1,6 +1,6 @@
 # PyTorch setup
 
-[Download the 0.7.10 test ZIP](corridorkey_pytorch_compositor-0.7.10.zip?raw=true) for Blender 5.3 or later.
+[Download the 0.8.2 test ZIP](corridorkey_pytorch_compositor-0.8.2.zip?raw=true) for Blender 5.3 or later.
 
 ### Upgrading from the MPS extension
 
@@ -16,15 +16,23 @@ Reapply your preferences after installation. Existing nodes and their bakes keep
 
 ### Updating the managed backend
 
-Install the latest PyTorch ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/35f9f360e1e7db52a5e94f2c9f4aa218ad84b447), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Existing bakes remain usable.
+Install the latest PyTorch ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Existing bakes remain usable.
+
+On MPS, version 0.7.12 streams weights directly into memory at the precision used for inference. With **Optimize MPS Inference** enabled, low-memory runs can start processing motion while the remaining weights load. No additional model download or setting is needed. [Startup measurements](performance.md#mps-startup-in-0712)
 
 Until the update succeeds, analysis continues with the previous backend. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
+
+### Repeated analyses
+
+Enable **Keep Model Loaded** in the add-on preferences to speed up repeated analyses in the same Blender session. This option is off by default and requires the current managed backend. The model uses several GB of RAM and unloads after five idle minutes. To free memory sooner, click **Unload Model** or turn off **Keep Model Loaded**. If you turn it off during analysis, Blender finishes the current job first.
+
+Each analysis still bakes the selected frames and uses the current hints and output settings. Changing **Time Awareness**, **Larger Batches** or model optimizations can trigger a reload. Cancelling inference releases the model.
 
 ### Frame range and progress
 
 With **Custom Range** off, the node displays the detected frames. It follows the selected strip’s trimmed range or the connected Image node’s **Start Frame** and **Frames**, including through reroutes. Stills use one frame. Other connections use the scene range. If a movie shows one frame, check **Frames** on its Image node.
 
-Enable **Custom Range** to edit **Start** and **End** side by side. They start at the detected range and retain your edits when you toggle the checkbox. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero. Reopen projects with existing custom bakes to use the saved frames without analyzing again.
+Enable **Custom Range** to edit the start and end frames beside the checkbox. They start at the detected range and retain your edits when you toggle the checkbox. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero. Reopen projects with existing custom bakes to use the saved frames without analyzing again.
 
 In the add-on preferences, **Show Time Estimate** and **Show Storage Estimate** are independent and off by default. Enable either to show it on **Analyze**.
 
@@ -34,7 +42,7 @@ With **Show Time Estimate** on, a successful bake provides a timing sample for s
 
 ### Analysis settings
 
-**Time Awareness** defaults to **Automatic**. The runtime uses the working resolution, frame count, and GPU memory budget to pick the largest frame window it estimates will fit. **Single Frame** uses a window and step of 1. **Four Frames** uses a window of 4 and a step of 2. Stage 2 refines one frame per call. Choose **Clear Bake** to change the bake settings.
+**Time Awareness** defaults to **Automatic**. The runtime uses the working resolution, frame count, and GPU memory budget to pick the largest frame window it estimates will fit. **Single Frame** uses a window and step of 1. **Four Frames** uses a window of 4 and a step of 2. Choose **Custom** and set **Window Size** to process 1–80 frames together. The step is half the window size rounded down, with a minimum of one frame. Larger windows can improve consistency across frames and use more memory. Stage 2 refines one frame per call. Choose **Clear Bake** to change the bake settings.
 
 Under **Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, or **All Frames** to sample it throughout the analysis range. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint during analysis.
 
@@ -67,10 +75,10 @@ Expand **Node Defaults** in the add-on preferences to set Time Awareness, Larger
 
 Changes under **Advanced** apply to the next analysis.
 
-- **Optimize MPS Inference** defaults to on. The backend loads checkpoint tensors directly, drops unused prediction heads and converts linear and convolution weights to BF16. Turn it off to compare with the original loading and precision settings.
-- **Fast Stage 2 Reconstruction** is optional on the updated managed MPS backend. Enable **Optimize MPS Inference** first. The model builds overlapping patches and combines them in 32-bit float. Rounding can affect individual colors and matte values, especially bright highlights. Leave it off when exact agreement with the previous backend matters. In the [0.6.5 Blender benchmark](../performance.md#standard-blender-benchmark), it saved 16.5% of Analyze time with Larger Batches on an M1 Pro. See the [pixel comparisons](../performance.md#fast-stage-2-reconstruction).
-- Under the add-on's **Advanced** preferences, click **Build Native Attention** to compile and test the optional MPSGraph kernel. It requires macOS 15 or later and Apple's developer tools. A successful build enables **Use Native MPSGraph Attention**. You can turn it off to compare mattes with the standard PyTorch path. The runtime also uses the standard path if the optional library is unavailable or incompatible.
-- **Larger Batches** is available with **Single Frame** and **Four Frames**. It increases some internal batch sizes without changing the model, resolution, or frame window. Larger batches can use more memory. If a shot runs out of memory, clear the option and analyze again. **Automatic** continues to choose its own batch sizes.
+- **Optimize MPS Inference** defaults to on. On managed backends from 0.7.11 onward (`--mps_fp16`), it loads checkpoint tensors directly, drops unused prediction heads, runs Stage 1 and Stage 2 in FP16 without autocast, compiles Metal kernels on demand (no Command Line Tools required), skips unused Stage 1 preview heads and includes fast Stage 2 reconstruction automatically. Frozen foundations stay on the BF16-weight path and RoPE periods stay in FP32. Earlier managed checkouts keep using BF16 until you click **Update MPS Backend**. Turn it off to compare with the original loading and precision settings.
+- **Fast Stage 2 Reconstruction** is included automatically with **Optimize MPS Inference** on managed backends from 0.7.11 onward, where the separate checkbox is hidden. On earlier managed checkouts, it remains an optional checkbox beneath **Optimize MPS Inference**. It builds overlapping patches and combines them in 32-bit float. Rounding can affect individual colors and matte values, especially bright highlights. See the [pixel comparisons](performance.md#fast-stage-2-reconstruction).
+- On macOS 15 or later, setup and backend updates automatically compile and verify the optional `MPSGraph` attention kernel when Apple's Command Line Tools are already installed, and reuse it when unchanged. On a first build, setup turns on **Use Native MPSGraph Attention**, which speeds up inference and lowers peak memory compared with PyTorch's unfused full-spatial attention. If the Command Line Tools are missing or the build fails, setup skips it quietly and leaves **Build Native Attention** (or **Rebuild Native Attention**) under **Advanced** preferences so you can build it manually after running `xcode-select --install`. You can turn **Use Native MPSGraph Attention** off to compare mattes with the standard PyTorch path. The runtime also uses the standard path if the optional library is unavailable or incompatible.
+- **Larger Batches** is available with **Single Frame**, **Four Frames**, and **Custom**. It increases some internal batch sizes without changing the model, resolution, or frame window. Larger batches can use more memory. If a shot runs out of memory, clear the option and analyze again. **Automatic** continues to choose its own batch sizes.
 
 Use **Advanced → Custom Paths** to override the cache folder or select your own Python executable, CorridorKey checkout, and FFmpeg executable. To use native attention with an external MPS checkout, run that checkout's `scripts/build_mps_attention.py` in its Python environment, then enable **Use Native MPSGraph Attention**.
 
@@ -86,4 +94,4 @@ Enable **Delete Temporary Copies After Analysis** in the add-on preferences to r
 
 ### Building from source
 
-From the repository root, run `blender --factory-startup --command extension build --source-dir pytorch/extension --output-dir pytorch`. This saves the versioned ZIP in `pytorch/`. On macOS, check Finder visibility with `ls -lO pytorch/*.zip`. If the ZIP is flagged `hidden`, run `chflags nohidden "pytorch/<filename>.zip"` with the actual filename. After verifying the build, move older ZIPs to `../oldVersions/` and update the download links.
+From the repository root, run `blender --factory-startup --command extension build --source-dir extension --output-dir .`. This saves the versioned ZIP in the repository root. On macOS, check Finder visibility with `ls -lO *.zip`. If the ZIP is flagged `hidden`, run `chflags nohidden "<filename>.zip"` with the actual filename. After verifying the build, move older ZIPs to `../oldVersions/` and update the download links.

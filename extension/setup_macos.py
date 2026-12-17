@@ -4,8 +4,10 @@
 import hashlib
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -110,11 +112,33 @@ def install_dependencies(root, target, install_packages):
     return env_python, ffmpeg
 
 
-def build_native_attention(root, paths):
+def native_attention_installed(checkout):
+    build = checkout / "corridorkey/native/build"
+    return (build / "mps_attention.so").is_file() and (build / "torch-version.txt").is_file()
+
+
+def can_build_native_attention():
+    if sys.platform != "darwin":
+        return False
+    if int(platform.mac_ver()[0].split(".")[0] or 0) < 15:
+        return False
+    try:
+        result = subprocess.run(
+            ["/usr/bin/xcode-select", "-p"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+    except OSError:
+        return False
+    directory = result.stdout.strip()
+    return result.returncode == 0 and bool(directory) and Path(directory).is_dir()
+
+
+def build_native_attention(root, paths, *, announce=True):
     if paths is None:
         raise RuntimeError("Set up the MPS runtime before building native attention.")
     python, checkout, _ = paths
-    print("SETUP 1 Building native MPSGraph attention with Xcode", flush=True)
+    if announce:
+        print("SETUP 1 Building native MPSGraph attention with Command Line Tools", flush=True)
     with tempfile.TemporaryDirectory(dir=root, prefix="native-attention-") as directory:
         staging = Path(directory)
         source = Path("corridorkey/native")
@@ -125,7 +149,8 @@ def build_native_attention(root, paths):
         for relative in (source / "mps_attention.mm", builder, loader):
             shutil.copy2(checkout / relative, staging / relative)
         subprocess.run([python, "-I", staging / builder], check=True, cwd=staging)
-        print("SETUP 2 Verifying native MPSGraph attention on the GPU", flush=True)
+        if announce:
+            print("SETUP 2 Verifying native MPSGraph attention on the GPU", flush=True)
         subprocess.run([
             python, "-I", "-c",
             "import runpy, sys, torch; "
@@ -141,3 +166,15 @@ def build_native_attention(root, paths):
         (checkout / build).mkdir(exist_ok=True)
         for name in ("mps_attention.so", "torch-version.txt"):
             (staging / build / name).replace(checkout / build / name)
+
+
+def maybe_build_native_attention(root, paths):
+    if paths is None or native_attention_installed(paths[1]) or not can_build_native_attention():
+        return False
+    print("SETUP 4 Building optional native MPSGraph attention", flush=True)
+    try:
+        build_native_attention(root, paths, announce=False)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"Skipping optional native MPSGraph attention: {error}", flush=True)
+        return False
+    return True

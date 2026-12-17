@@ -27,11 +27,16 @@ def check_defaults(addon, root):
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 13, 27
         tree, source, original = new_node(addon)
+        assert original.temporal == "AUTO"
+        prefs.default_temporal = "CUSTOM"
+        prefs.default_window_size = 7
         prefs.default_custom_range = True
         prefs.default_expand_outputs = True
         prefs.default_despill_strength = 0.25
         prefs.default_hint_confidence = 0.75
         node = tree.nodes.new(addon.NODE_ID)
+        assert node.temporal == "CUSTOM" and node.window_size == 7
+        assert original.temporal == "AUTO"
         assert node.custom_range and (node.start_frame, node.bake_end) == (13, 27)
         assert node.inputs[addon.DESPILL_STRENGTH].default_value == 0.25
         assert node.inputs[addon.HINT_CONFIDENCE].default_value == 0.75

@@ -30,12 +30,6 @@ def will_reuse(config):
     return "session" in config and loaded() and _key == _session_key(config)
 
 
-def matches(native_attention, mps_optimized, fast_reconstruction, time_awareness, larger_batches):
-    return loaded() and _key is not None and _key[2:] == (
-        native_attention, mps_optimized, fast_reconstruction, time_awareness, larger_batches
-    )
-
-
 def expire():
     unload(expired=True)
 

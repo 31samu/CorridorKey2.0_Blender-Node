@@ -46,7 +46,10 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if writer_format == "NONE":
         command.extend(("--exr_compression", "none"))
     if runtime_target.is_mps() and config.get("mps_optimized"):
-        command.append("--mps_bf16")  # Includes fast loading.
+        if config.get("mps_fp16"):
+            command.append("--mps_fp16")  # Includes fast loading and fast reconstruction.
+        else:
+            command.append("--mps_bf16")  # Includes fast loading.
         if config.get("fast_reconstruction"):
             command.append("--mps_fast_reconstruction")
     if (temporal := config["time_awareness"]) != "AUTO":

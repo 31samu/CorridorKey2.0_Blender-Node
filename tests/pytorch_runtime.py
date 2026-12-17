@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the Windows installer on any host with local fixtures and no CUDA device."""
 
+from contextlib import redirect_stdout
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
+import subprocess
 import tarfile
 from types import SimpleNamespace
 from unittest import TestCase
@@ -120,6 +122,18 @@ def check_targets(addon, root):
         assert config["session"] == [str(paths[0]), str(checkout)]
         assert command[0] == str(checkout / "infer.py")
         assert "--png_rgb_bits" in command
+        node.temporal = "CUSTOM"
+        for frames, stride in ((1, 1), (7, 3), (80, 40)):
+            node.window_size = frames
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert config["time_awareness"] == str(frames)
+            assert command[command.index("--hann_chunk") + 1] == str(frames)
+            assert command[command.index("--hann_stride") + 1] == str(stride)
+            assert "--low_vram" in command
+        node.temporal = "AUTO"
+        _, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert not {"--hann_chunk", "--hann_stride", "--low_vram"}.intersection(command)
+        node.temporal = "1"
         for revision in ("b77df40bb346d7fffa99eed817bf4849d1cbc44c",
                          "4168bc213ac0ec546255decf82c0d307a7b7c898",
                          "416c342678898110ad85882548ce77639f5060ca"):
@@ -141,6 +155,46 @@ def check_targets(addon, root):
             config, command, _ = addon.prepare_analysis(context, node, prefs, root)
             assert "session" not in config
             assert any(arg.endswith("fit_bake.py") for arg in command)
+        prev_png10 = root / "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], prev_png10, paths[2])):
+            assert addon.setup_ui.update_available()
+            prefs.cache_format = "PNG10"
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert config["native_formats"] and config["session"][1] == str(prev_png10)
+            assert "--png_rgb_bits" in command
+    with (patch.object(addon.setup_ui, "managed_paths", return_value=paths),
+          patch.object(addon.torch_backend, "validate_runtime"),
+          patch.object(targets, "TARGET", targets.MPS)):
+        prefs.cache_format = "ZIP"
+        prefs.keep_model_loaded = False
+        prefs.mps_optimized = True
+        prefs.fast_reconstruction = False
+        config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert config["mps_fp16"] and config["fast_reconstruction"]
+        assert "--mps_fp16" in command and "--mps_bf16" not in command
+        prefs.keep_model_loaded = True
+        prefs.cache_format = "PNG10"
+        current = addon.inference_options(node, prefs, *paths[:2])
+        assert current["fast_reconstruction"]
+        prior = root / "backend-5ea6b5377527171eef36712b06154eeae2da509c"
+        options = addon.inference_options(node, prefs, paths[0], prior)
+        assert options["mps_fp16"] and options["native_formats"] and options["session"][1] == str(prior)
+        previous = root / "backend-94cf2e2550c464c73efd3cfa0e2e1b879d96f601"
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
+            assert addon.setup_ui.update_available()
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert config["session"][1] == str(previous) and config["fast_reconstruction"]
+            assert "--mps_fp16" in command and "--png_rgb_bits" in command
+            assert addon.analysis_cost(node, scene, prefs, 5, current)[1] != addon.analysis_cost(node, scene, prefs, 5, config)[1]
+        prefs.mps_optimized = False
+        config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert not config["fast_reconstruction"] and "--mps_fp16" not in command
+        prefs.mps_optimized = True
+        prev = root / "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], prev, paths[2])):
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert not config["mps_fp16"] and not config["fast_reconstruction"]
+            assert "--mps_bf16" in command and "--mps_fp16" not in command
 
 
 def check_windows_install(addon, root):
@@ -189,8 +243,7 @@ def check_model_session(addon, root):
             assert not session.loaded() and not session.will_reuse(config)
             session.finish(process, True)
             assert session.loaded() and session.will_reuse(config)
-            assert session.matches(False, None, None, "1", False)
-            assert not session.matches(True, None, None, "1", False)
+            assert not session.will_reuse(dict(config, native_attention=True))
             assert bpy.app.timers.is_registered(session.expire)
             session.submit(config, ["infer.py", "--input", "second"], {}, root)
             assert not bpy.app.timers.is_registered(session.expire)
@@ -218,8 +271,8 @@ def check_model_session(addon, root):
     try:
         prefs = entry.preferences
         prefs.show_advanced = True
-        _, cold = addon.analysis_cost(node, bpy.context.scene, prefs, 5, warm=False)
-        _, warm = addon.analysis_cost(node, bpy.context.scene, prefs, 5, warm=True)
+        _, cold = addon.analysis_cost(node, bpy.context.scene, prefs, 5, {}, warm=False)
+        _, warm = addon.analysis_cost(node, bpy.context.scene, prefs, 5, {}, warm=True)
         assert warm == (*cold, "warm")
         fake_paths = (root / "python", addon.setup_runtime.backend_path(root), root / "ffmpeg")
         with (patch.object(addon.setup_ui, "managed_paths", return_value=fake_paths) as lookup,
@@ -229,3 +282,105 @@ def check_model_session(addon, root):
             assert lookup.call_count == 1
     finally:
         addons.remove(entry)
+
+
+def check_macos_native_attention(addon, root):
+    runtime = addon.setup_runtime
+    macos = runtime.setup_macos
+    checkout = root / "backend"
+    paths = (root / "python", checkout, root / "ffmpeg")
+    dev_dir = root / "CommandLineTools"
+    dev_dir.mkdir()
+
+    def xcode_select(returncode, stdout=""):
+        return SimpleNamespace(returncode=returncode, stdout=stdout)
+
+    with (patch.object(macos.sys, "platform", "darwin"),
+          patch.object(macos.platform, "mac_ver", return_value=("15.2", ("", "", ""), "arm64")),
+          patch.object(macos.subprocess, "run", return_value=xcode_select(0, f"{dev_dir}\n"))):
+        assert macos.can_build_native_attention()
+    with (patch.object(macos.sys, "platform", "linux"),
+          patch.object(macos.platform, "mac_ver", return_value=("15.2", ("", "", ""), "arm64"))):
+        assert not macos.can_build_native_attention()
+    with (patch.object(macos.sys, "platform", "darwin"),
+          patch.object(macos.platform, "mac_ver", return_value=("14.7", ("", "", ""), "arm64"))):
+        assert not macos.can_build_native_attention()
+    with (patch.object(macos.sys, "platform", "darwin"),
+          patch.object(macos.platform, "mac_ver", return_value=("15.2", ("", "", ""), "arm64")),
+          patch.object(macos.subprocess, "run", return_value=xcode_select(2))):
+        assert not macos.can_build_native_attention()
+    with (patch.object(macos.sys, "platform", "darwin"),
+          patch.object(macos.platform, "mac_ver", return_value=("15.2", ("", "", ""), "arm64")),
+          patch.object(macos.subprocess, "run", return_value=xcode_select(0, str(root / "missing")))):
+        assert not macos.can_build_native_attention()
+
+    with (patch.object(macos, "can_build_native_attention", return_value=False),
+          patch.object(macos, "build_native_attention") as build):
+        assert not macos.maybe_build_native_attention(root, paths)
+        build.assert_not_called()
+
+    with (patch.object(macos, "can_build_native_attention", return_value=True),
+          patch.object(macos, "build_native_attention") as build):
+        assert macos.maybe_build_native_attention(root, paths)
+        build.assert_called_once_with(root, paths, announce=False)
+
+    with (patch.object(macos, "can_build_native_attention", return_value=True),
+          patch.object(macos, "build_native_attention",
+                       side_effect=subprocess.CalledProcessError(1, ["xcrun"]))):
+        assert not macos.maybe_build_native_attention(root, paths)
+
+    fixture_files(checkout, (
+        "corridorkey/native/mps_attention.mm",
+        "corridorkey/mps_attention.py",
+        "scripts/build_mps_attention.py",
+    ))
+
+    def fake_build_run(command, cwd, **kwargs):
+        if "build_mps_attention.py" in str(command[-1]):
+            fixture_files(cwd, (
+                "corridorkey/native/build/mps_attention.so",
+                "corridorkey/native/build/torch-version.txt",
+            ))
+
+    output = StringIO()
+    with (patch.object(macos.subprocess, "run", side_effect=fake_build_run),
+          redirect_stdout(output)):
+        macos.build_native_attention(root, paths)
+    assert "Command Line Tools" in output.getvalue() and "Xcode" not in output.getvalue()
+    assert macos.native_attention_installed(checkout)
+
+    quiet = StringIO()
+    with (patch.object(macos.subprocess, "run", side_effect=fake_build_run),
+          redirect_stdout(quiet)):
+        macos.build_native_attention(root, paths, announce=False)
+    assert "SETUP " not in quiet.getvalue()
+
+    with (patch.object(macos, "can_build_native_attention", return_value=True),
+          patch.object(macos, "build_native_attention") as build):
+        assert not macos.maybe_build_native_attention(root, paths)
+        build.assert_not_called()
+
+    mps_root = root / "mps"
+    mps_root.mkdir()
+    target = addon.runtime_target.MPS
+    fixture_files(mps_root, (target.python, target.ffmpeg))
+    fixture_files(mps_root / "models", runtime.MODEL_FILES)
+
+    def fetch(url, archive, checksum):
+        archive.write_bytes(backend_archive(runtime.BACKEND_REVISION))
+
+    def bootstrap(directory, target, install_packages):
+        return directory / target.python, directory / target.ffmpeg
+
+    def attach(staged, dest, models, previous):
+        fixture_files(staged, runtime.MODEL_FILES)
+
+    with (patch.object(macos, "fetch", fetch),
+          patch.object(macos, "install_dependencies", bootstrap),
+          patch.object(macos, "attach_models", side_effect=attach),
+          patch.object(macos, "maybe_build_native_attention", return_value=False) as maybe_build,
+          patch.object(runtime, "run")):
+        runtime.install(mps_root, target)
+    expected = (mps_root / target.python, runtime.backend_path(mps_root), mps_root / target.ffmpeg)
+    maybe_build.assert_called_once_with(mps_root, expected)
+    assert runtime.installed_paths(mps_root, target)[1] == expected[1]

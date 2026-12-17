@@ -9,7 +9,7 @@ import uuid
 
 import bpy
 
-from . import process_control, runtime_target, setup_runtime as installer
+from . import process_control, runtime_target, setup_macos, setup_runtime as installer
 from .runtime_target import BACKEND_NAME, UNSUPPORTED
 
 ADDON_ID = __package__
@@ -63,9 +63,18 @@ def uses_fork(prefs, checkout):
             and checkout.name.startswith("backend-"))
 
 
+def supports_fp16(checkout):
+    return checkout.name in (
+        installer.backend_path(checkout.parent).name,
+        "backend-5ea6b5377527171eef36712b06154eeae2da509c",
+        "backend-94cf2e2550c464c73efd3cfa0e2e1b879d96f601",
+    )
+
+
 def supports_model_reuse(checkout):
     # These revisions support the worker protocol, direct writers and fast reconstruction.
-    return (checkout == installer.backend_path(checkout.parent)
+    return (supports_fp16(checkout)
+            or checkout.name == "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
             or checkout.name == "backend-b77df40bb346d7fffa99eed817bf4849d1cbc44c"
             or checkout.name == "backend-416c342678898110ad85882548ce77639f5060ca"
             or checkout.name == "backend-4168bc213ac0ec546255decf82c0d307a7b7c898")
@@ -100,7 +109,7 @@ class CorridorKeySetup(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         if properties.build_native:
-            return "Compile and test the optional MPSGraph attention library using Apple's developer tools"
+            return "Compile and test the optional MPSGraph attention library using Apple's Command Line Tools"
         if update_available():
             return f"Download and verify the {BACKEND_NAME} backend update. Reuse installed models, Python and PyTorch"
         return cls.bl_description
@@ -147,6 +156,8 @@ class CorridorKeySetup(bpy.types.Operator):
         except OSError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        previous = None if self.build_native else managed_paths()
+        self.had_native = bool(previous and setup_macos.native_attention_installed(previous[1]))
         self.steps = 2 if self.build_native else 4
         self.message = f"1/{self.steps} · Starting setup…"
         self.cancelled = False
@@ -174,9 +185,15 @@ class CorridorKeySetup(bpy.types.Operator):
             failed_log = self.log
             self.report({"ERROR"}, f"{label} failed. See {self.log}")
             return {"CANCELLED"}
+        prefs = context.preferences.addons[ADDON_ID].preferences
+        paths = managed_paths()
         if self.build_native:
-            context.preferences.addons[ADDON_ID].preferences.native_attention = True
+            prefs.native_attention = True
             self.report({"INFO"}, "Native MPSGraph attention is ready.")
+        elif (runtime_target.is_mps() and not self.had_native
+              and paths is not None and setup_macos.native_attention_installed(paths[1])):
+            prefs.native_attention = True
+            self.report({"INFO"}, f"CorridorKey {BACKEND_NAME} and native attention are ready.")
         else:
             self.report({"INFO"}, f"CorridorKey {BACKEND_NAME} is ready.")
         return {"FINISHED"}
@@ -257,14 +274,13 @@ def draw_native_attention(layout, prefs, paths=_UNSET):
         paths = managed_paths()
     if paths is None or prefs.runtime_python or prefs.runtime_checkout:
         return
-    build = paths[1] / "corridorkey/native/build"
-    installed = (build / "mps_attention.so").is_file() and (build / "torch-version.txt").is_file()
+    installed = setup_macos.native_attention_installed(paths[1])
     row = layout.row()
     row.enabled = active_setup is None
     text = "Rebuild Native Attention" if installed else "Build Native Attention"
     row.operator(CorridorKeySetup.bl_idname, text=text).build_native = True
     if not installed:
-        layout.label(text="macOS 15+ and Apple developer tools required.")
+        layout.label(text="Faster MPS and lower peak memory. Needs macOS 15+ and Command Line Tools.")
 
 
 CLASSES = (CorridorKeySetup, CorridorKeySetupCancel)

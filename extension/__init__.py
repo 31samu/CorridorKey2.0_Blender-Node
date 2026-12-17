@@ -44,6 +44,11 @@ TIME_AWARENESS_ITEMS = (
     ("AUTO", "Automatic", "Use the largest frame window estimated to fit available GPU memory at this resolution"),
     ("1", "Single Frame", "Use one frame per Stage 1 window"),
     ("4", "Four Frames", "Use four-frame Stage 1 windows with a two-frame stride"),
+    ("CUSTOM", "Custom", "Set the number of frames processed together in Stage 1"),
+)
+WINDOW_SIZE = dict(
+    name="Window Size", default=4, min=1, max=80,
+    description="Frames per Stage 1 window. Larger windows use more memory",
 )
 GARBAGE_MASK = "Garbage Mask"
 PREVIEW_NODE = "Mask Preview"
@@ -278,20 +283,23 @@ class CorridorKeyPreferences(AddonPreferences):
     )
     mps_optimized: BoolProperty(
         name="Optimize MPS Inference",
-        description="Load weights directly and use BF16 for linear and convolution layers. "
-                    "Saves ~18% in processing time",
+        description="Load weights directly and run Stage 1 and Stage 2 in FP16 with Metal kernels "
+                    "on the updated backend (BF16 on older managed checkouts). Includes fast Stage 2 "
+                    "reconstruction on the updated backend",
         default=True,
     )
     fast_reconstruction: BoolProperty(
         name="Fast Stage 2 Reconstruction",
-        description="Reduced Analyze time by ~16% in a 16-frame 720p test on an M1 Pro with Larger Batches. "
-                    "Requires Optimize MPS Inference. Small color and matte differences are possible",
+        description="Included automatically with Optimize MPS Inference on the updated backend. "
+                    "On earlier managed backends, reduces Analyze time by ~16% on an M1 Pro with "
+                    "Larger Batches; small color and matte differences are possible",
         default=False,
     )
     native_attention: BoolProperty(
         name="Use Native MPSGraph Attention",
-        description="Use the optional native attention library when available. "
-                    "Saves ~5% in processing time",
+        description="Use the optional async native attention library when available. "
+                    "Speeds up MPS inference and lowers peak memory; built automatically during setup "
+                    "and updates when Apple's Command Line Tools are installed",
         default=False,
     )
     show_time_estimate: BoolProperty(
@@ -361,6 +369,7 @@ class CorridorKeyPreferences(AddonPreferences):
     default_temporal: EnumProperty(
         name="Time Awareness", items=TIME_AWARENESS_ITEMS, default="AUTO",
     )
+    default_window_size: IntProperty(**WINDOW_SIZE)
     default_larger_batches: BoolProperty(
         name="Larger Batches",
         description="Use larger internal batches for manual frame windows on new nodes",
@@ -396,6 +405,8 @@ class CorridorKeyPreferences(AddonPreferences):
         if self.show_node_defaults:
             defaults = layout.box()
             defaults.prop(self, "default_temporal")
+            if self.default_temporal == "CUSTOM":
+                defaults.prop(self, "default_window_size")
             if runtime_target.is_mps():
                 batches = defaults.row()
                 batches.enabled = self.default_temporal != "AUTO"
@@ -434,7 +445,7 @@ class CorridorKeyPreferences(AddonPreferences):
             if runtime_target.is_mps():
                 if paths and setup_ui.uses_fork(self, paths[1]):
                     layout.prop(self, "mps_optimized")
-                    if setup_ui.supports_model_reuse(paths[1]):
+                    if setup_ui.supports_model_reuse(paths[1]) and not setup_ui.supports_fp16(paths[1]):
                         row = layout.row()
                         row.enabled = self.mps_optimized
                         row.prop(self, "fast_reconstruction")
@@ -486,6 +497,7 @@ class CorridorKeyNodeBase:
         description="How many neighboring frames the first stage processes together",
         items=TIME_AWARENESS_ITEMS,
     )
+    window_size: IntProperty(**WINDOW_SIZE)
     larger_batches: BoolProperty(
         name="Larger Batches",
         description="Use larger internal batches for manual frame windows. This can speed up analysis and uses more memory",
@@ -523,6 +535,7 @@ class CorridorKeyNodeBase:
         hint_frames = FIRST_FRAME
         if prefs:
             self.temporal = prefs.default_temporal
+            self.window_size = prefs.default_window_size
             self.larger_batches = runtime_target.is_mps() and prefs.default_larger_batches
             self.inputs[DESPILL_SCREEN].default_value = prefs.default_screen
             self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
@@ -564,23 +577,27 @@ class CorridorKeyNodeBase:
         temporal = fields.split(factor=0.55, align=True)
         temporal.label(text="Time Awareness")
         temporal.prop(self, "temporal", text="")
+        if self.temporal == "CUSTOM":
+            fields.prop(self, "window_size")
         if runtime_target.is_mps() and self.temporal != "AUTO":
             fields.prop(self, "larger_batches")
-        fields.prop(self, "custom_range")
+        frame_row = fields.split(factor=0.48)
+        frame_row.prop(self, "custom_range")
         if baked:
             source = self.node_tree.nodes[KEYED_FRAMES]
-            first, count = source.frame_start, source.frame_duration
-            fields.label(text=f"Frames {first} – {first + count - 1}")
+            first = source.frame_start
+            last = first + source.frame_duration - 1
         elif job:
-            fields.label(text=f"Frames {job.start_frame} – {job.start_frame + job.frame_count - 1}")
+            first = job.start_frame
+            last = first + job.frame_count - 1
         else:
             first, last = analysis_range(self, context.scene)
-            if self.custom_range:
-                row = fields.row(align=True)
-                row.prop(self, "start_frame", text="Start")
-                row.prop(self, "bake_end", text="End")
-            else:
-                fields.label(text=f"Frames {first} – {last}")
+        if self.custom_range and not baked and job is None:
+            row = frame_row.row(align=True)
+            row.prop(self, "start_frame", text="")
+            row.prop(self, "bake_end", text="")
+        else:
+            frame_row.label(text=f"{first} – {last}")
         if job:
             layout.operator("node.corridorkey_pytorch_cancel", text="Cancel").node_name = self.name
             if job.progress is None:
@@ -606,14 +623,13 @@ class CorridorKeyNodeBase:
                 prefs = context.preferences.addons[ADDON_ID].preferences
                 if prefs.show_time_estimate or prefs.show_storage_estimate:
                     count = last - first + 1
-                    warm = prefs.keep_model_loaded and model_session.matches(
-                        runtime_target.is_mps() and prefs.native_attention,
-                        prefs.mps_optimized if runtime_target.is_mps() else None,
-                        (prefs.mps_optimized and prefs.fast_reconstruction) if runtime_target.is_mps() else None,
-                        self.temporal,
-                        runtime_target.is_mps() and self.temporal != "AUTO" and self.larger_batches,
-                    )
-                    size, key = analysis_cost(self, context.scene, prefs, count, warm=warm)
+                    options = {}
+                    if prefs.show_time_estimate and not (prefs.runtime_checkout or prefs.runtime_python):
+                        paths = setup_ui.managed_paths()
+                        if paths:
+                            options = inference_options(self, prefs, paths[0], paths[1])
+                    size, key = analysis_cost(self, context.scene, prefs, count, options,
+                                              warm=model_session.will_reuse(options))
                     estimates = []
                     if prefs.show_time_estimate:
                         if estimate := timing_history().estimate(key, count):
@@ -1003,7 +1019,11 @@ def scene_size(scene):
     return max(4, render.resolution_x * percent // 100), max(4, render.resolution_y * percent // 100)
 
 
-def analysis_cost(node, scene, prefs, count, *, warm=False):
+def time_awareness(node):
+    return str(node.window_size) if node.temporal == "CUSTOM" else node.temporal
+
+
+def analysis_cost(node, scene, prefs, count, options, *, warm=False):
     strip, _ = strip_compositor(scene, node.id_data)
     native = (0, 0)
     if strip:
@@ -1018,8 +1038,9 @@ def analysis_cost(node, scene, prefs, count, *, warm=False):
     width, height = native if strip else scene_size(scene)
     precision = "half" if prefs.cache_format in torch_backend.PNG_FORMATS else prefs.exr_dtype
     size = analysis.cache_estimate(count, width, height, hints, exr_dtype=precision)
-    key = (width, height, bool(strip), node.temporal, node.larger_batches, prefs.cache_format,
-           prefs.mps_optimized, prefs.fast_reconstruction, prefs.native_attention)
+    key = (width, height, bool(strip), time_awareness(node), node.larger_batches, prefs.cache_format,
+           options.get("backend", ""), options.get("mps_optimized", False),
+           options.get("fast_reconstruction", False), prefs.native_attention)
     if warm:
         key = (*key, "warm")
     return size, key
@@ -1027,7 +1048,7 @@ def analysis_cost(node, scene, prefs, count, *, warm=False):
 
 def analysis_inputs(node, scene, config):
     """Snapshot analysis inputs, excluding live mask and despill controls."""
-    settings = (node.temporal, node.larger_batches)
+    settings = (time_awareness(node), node.larger_batches)
     values = tuple(node.inputs[key].default_value for key in (HINT_CONFIDENCE, HINT_FRAMES))
     links = []
     visited = set()
@@ -1136,6 +1157,29 @@ def get_node(context, name):
     return node if node and node.bl_idname in NODE_IDS else None
 
 
+def inference_options(node, prefs, python, checkout):
+    config = {}
+    config["time_awareness"] = time_awareness(node)
+    config["larger_batches"] = runtime_target.is_mps() and node.temporal != "AUTO" and node.larger_batches
+    config["native_attention"] = runtime_target.is_mps() and prefs.native_attention
+    if setup_ui.uses_fork(prefs, checkout):
+        config["backend"] = checkout.name
+        has_fp16 = setup_ui.supports_fp16(checkout)
+        supports_reuse = setup_ui.supports_model_reuse(checkout)
+        if supports_reuse and getattr(prefs, "keep_model_loaded", False):
+            config["session"] = [str(python), str(checkout)]
+        config["native_formats"] = supports_reuse or checkout.name == "backend-ed2f3b3b83be2b418ae09c962f9a3202a1d94172"
+        if prefs.cache_format == "PNG10":
+            config["native_formats"] = (
+                has_fp16 or checkout.name == "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
+            )
+        if runtime_target.is_mps():
+            config["mps_optimized"] = prefs.mps_optimized
+            config["mps_fp16"] = prefs.mps_optimized and has_fp16
+            config["fast_reconstruction"] = supports_reuse and prefs.mps_optimized and (has_fp16 or prefs.fast_reconstruction)
+    return config
+
+
 def prepare_analysis(context, node, prefs, destination):
     python, checkout, ffmpeg = setup_ui.analysis_paths(prefs)
     torch_backend.validate_runtime(python, checkout, ffmpeg)
@@ -1148,19 +1192,7 @@ def prepare_analysis(context, node, prefs, destination):
     config["linear_color_space"] = torch_backend.LINEAR_COLOR_SPACE
     config["cache_format"] = prefs.cache_format
     config["exr_dtype"] = prefs.exr_dtype
-    config["time_awareness"] = node.temporal
-    config["larger_batches"] = runtime_target.is_mps() and node.temporal != "AUTO" and node.larger_batches
-    config["native_attention"] = runtime_target.is_mps() and prefs.native_attention
-    if setup_ui.uses_fork(prefs, checkout):
-        supports_reuse = setup_ui.supports_model_reuse(checkout)
-        if supports_reuse and getattr(prefs, "keep_model_loaded", False):
-            config["session"] = [str(python), str(checkout)]
-        config["native_formats"] = supports_reuse or checkout.name == "backend-ed2f3b3b83be2b418ae09c962f9a3202a1d94172"
-        if prefs.cache_format == "PNG10":
-            config["native_formats"] = checkout == setup_ui.installer.backend_path(checkout.parent)
-        if runtime_target.is_mps():
-            config["mps_optimized"] = prefs.mps_optimized
-            config["fast_reconstruction"] = supports_reuse and prefs.mps_optimized and prefs.fast_reconstruction
+    config.update(inference_options(node, prefs, python, checkout))
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
     return config, command, torch_backend.output_sequences(output, config["cache_format"])
@@ -1217,7 +1249,8 @@ class CorridorKeyAnalyze(Operator):
             self.config = config
             self.inputs_at_start = analysis_inputs(node, context.scene, config)
             self.discard_inputs = prefs.discard_inputs
-            estimate, self.timing_key = analysis_cost(node, context.scene, prefs, config["last"] - config["first"] + 1)
+            estimate, self.timing_key = analysis_cost(
+                node, context.scene, prefs, config["last"] - config["first"] + 1, config)
             if estimate > shutil.disk_usage(destination).free:
                 self.report({"WARNING"}, "Cache estimate exceeds free space. Compression may reduce actual usage.")
             self.baking = True
@@ -1262,6 +1295,7 @@ class CorridorKeyAnalyze(Operator):
         env = os.environ.copy()
         if runtime_target.is_mps() and not self.baking:
             env["CORRIDORKEY_MPS_NATIVE_ATTENTION"] = "1" if self.native_attention else "0"
+            env.setdefault("MallocLargeCache", "0")
         if not self.baking and "session" in self.config:
             self.process = model_session.submit(self.config, command, env, self.destination)
             self.completion = self.destination / "scratch" / "complete"

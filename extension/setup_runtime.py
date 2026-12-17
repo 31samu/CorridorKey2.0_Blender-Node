@@ -22,9 +22,9 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
+BACKEND_REVISION = "453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "b5eec8d5980ff36d2f8b0338e071f77c8ebc9c4349e2520f3298dc0984b0b57f"
+BACKEND_HASH = "a502eccc22dff1301b0dc32f403ad6295e7cc5068673f364c302596d2c6c6780"
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (
@@ -151,6 +151,8 @@ def install(root, target=TARGET):
     pending = root / "ready.tmp"
     pending.write_text(BACKEND_REVISION, encoding="ascii")
     pending.replace(root / "ready")
+    if target.gpu == "MPS":
+        setup_macos.maybe_build_native_attention(root, (python, checkout, ffmpeg))
     shutil.rmtree(root / "pip-cache", ignore_errors=True)
     for entry in root.iterdir():
         if (entry != checkout and entry.is_dir() and not entry.is_symlink()
