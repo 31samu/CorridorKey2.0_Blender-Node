@@ -4,6 +4,7 @@
 from functools import partial
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,9 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "416c342678898110ad85882548ce77639f5060ca"
+BACKEND_REVISION = "35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "823babb6937332c6f7c82546cbb955a3f91d4df7c04266e733bc245b81e0240d"
+BACKEND_HASH = "b5eec8d5980ff36d2f8b0338e071f77c8ebc9c4349e2520f3298dc0984b0b57f"
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (
@@ -151,6 +152,10 @@ def install(root, target=TARGET):
     pending.write_text(BACKEND_REVISION, encoding="ascii")
     pending.replace(root / "ready")
     shutil.rmtree(root / "pip-cache", ignore_errors=True)
+    for entry in root.iterdir():
+        if (entry != checkout and entry.is_dir() and not entry.is_symlink()
+                and re.fullmatch(r"backend-[0-9a-f]{40}", entry.name)):
+            shutil.rmtree(entry, ignore_errors=True)
 
 
 if __name__ == "__main__":

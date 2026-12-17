@@ -11,6 +11,15 @@ import bpy
 
 
 def bake(config):
+    # Factory startup loads add-on nodes as NodeUndefined, which outputs black.
+    # Bind their saved trees without importing add-ons or running project scripts.
+    for index, identifier in enumerate(config.get("custom_groups", ())):
+        if bpy.types.Node.bl_rna_get_subclass_py(identifier) is None:
+            group = type(f"BakeGroup{index}", (bpy.types.CompositorNodeCustomGroup,), {
+                "bl_idname": identifier, "bl_label": "Baked Group",
+            })
+            bpy.utils.register_class(group)
+
     scene = bpy.data.scenes[config["scene"]]
     context = config["context"]
     render = scene.render
@@ -26,6 +35,8 @@ def bake(config):
     if context == "strip":
         editor = scene.sequence_editor
         strip = editor.strips[config["strip"]]
+        if hasattr(strip, "use_proxy"):
+            strip.use_proxy = False
         elements = getattr(strip, "elements", ())
         if elements and elements[0].orig_width and elements[0].orig_height:
             render.resolution_x = elements[0].orig_width

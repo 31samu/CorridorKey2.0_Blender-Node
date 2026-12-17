@@ -16,8 +16,24 @@ _busy = False
 _release_after_job = False
 
 
+def _session_key(config):
+    python, checkout = config["session"]
+    return (python, checkout, config["native_attention"], config.get("mps_optimized"),
+            config.get("fast_reconstruction"), config["time_awareness"], config["larger_batches"])
+
+
 def loaded():
     return not _busy and _process is not None and _process.poll() is None
+
+
+def will_reuse(config):
+    return "session" in config and loaded() and _key == _session_key(config)
+
+
+def matches(native_attention, mps_optimized, fast_reconstruction, time_awareness, larger_batches):
+    return loaded() and _key is not None and _key[2:] == (
+        native_attention, mps_optimized, fast_reconstruction, time_awareness, larger_batches
+    )
 
 
 def expire():
@@ -44,8 +60,7 @@ def unload(*, expired=False):
 def submit(config, command, env, directory):
     global _process, _key, _busy, _release_after_job
     python, checkout = config["session"]
-    key = (python, checkout, config["native_attention"], config.get("mps_optimized"),
-           config.get("fast_reconstruction"), config["time_awareness"], config["larger_batches"])
+    key = _session_key(config)
     if not loaded() or _key != key:
         unload()
         _process = subprocess.Popen(

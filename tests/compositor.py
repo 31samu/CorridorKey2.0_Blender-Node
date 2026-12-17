@@ -47,7 +47,7 @@ def check_strip(addon, root):
     before = addon.analysis_inputs(node, bpy.context.scene, config)
     strip.right_handle = 25
     assert addon.analysis_inputs(node, bpy.context.scene, config) != before
-    node.range_mode = "CUSTOM"
+    node.custom_range = True
     node.bake_end = 25
     with TestCase().assertRaisesRegex(ValueError, "inside the selected strip"):
         config_for(addon, node, root)
@@ -63,11 +63,35 @@ def check_render(addon, root):
     effects.new("Target").node_group = tree
     effects.new("Later").node_group = tree.copy()
     effects.active = effects[1]
-    config = config_for(addon, node, root)
+    # Simulate an upstream mask add-on missing from the factory-startup worker.
+    class SavedMask(bpy.types.CompositorNodeCustomGroup):
+        bl_idname = "CompositorNodeTestSavedMask"
+        bl_label = "Test Mask"
+
+    bpy.utils.register_class(SavedMask)
+    try:
+        mask = tree.nodes.new(SavedMask.bl_idname)
+        group = bpy.data.node_groups.new("Saved Mask", "CompositorNodeTree")
+        group.interface.new_socket(name="Matte", in_out="OUTPUT", socket_type="NodeSocketFloat")
+        group.nodes.new("NodeGroupOutput").inputs["Matte"].default_value = 1.0
+        mask.node_tree = group
+        tree.links.new(mask.outputs["Matte"], node.inputs[addon.ALPHA_HINT])
+        config = config_for(addon, node, root)
+        assert not config["hint"]["every_frame"] and config["first"] == 11
+        assert SavedMask.bl_idname in config["custom_groups"]
+    finally:
+        bpy.utils.unregister_class(SavedMask)
     if hasattr(addon, "torch_backend"):
         config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
     worker = import_module(addon.__name__ + ".bake_input")
-    worker.bake(config)
+    try:
+        worker.bake(config)
+        hint = bpy.data.images.load(str(root / "matte-hint.png"))
+        assert hint.size[:] == (16, 16) and hint.pixels[0] > 0.99
+    finally:
+        restored = bpy.types.Node.bl_rna_get_subclass_py("CompositorNodeTestSavedMask")
+        if restored:
+            bpy.utils.unregister_class(restored)
     assert effects[0].node_group != tree and not effects[1].enable_for_render
     assert tree.nodes.get(node.name) and not effects[0].node_group.nodes.get(node.name)
     suffix = "exr" if hasattr(addon, "torch_backend") else "png"

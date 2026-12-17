@@ -68,7 +68,7 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert)
         geometry = [None] * len(paths)
     else:
         canvas = (max(h for _, h, *_ in geometry), max(w for w, *_ in geometry))
-    png = cache_format == "PNG"
+    png = cache_format in ("PNG", "PNG10")
     target = output / ("baked-input_cutout_png" if png else "baked-input_cutout_exr")
     target.mkdir(exist_ok=True)
     params = (cv2.IMWRITE_PNG_COMPRESSION, 1) if png else (
@@ -89,7 +89,11 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert)
                 raise ValueError(f"Keyed frame {path.name} does not match the model canvas.")
             pixels = np.rot90(pixels[top:top + h, left:left + w], -turns)
         if png and extension != "png":
-            pixels = np.rint(np.clip(pixels, 0, 1) * 65535).astype(np.uint16)
+            pixels = np.clip(pixels, 0, 1)
+            if cache_format == "PNG10":
+                rgb = pixels[..., :3]
+                rgb[:] = np.rint(rgb * 1023) / 1023
+            pixels = np.rint(pixels * 65535).astype(np.uint16)
         dest = target / (path.stem + (".png" if png else ".exr"))
         write_frame(dest, pixels, params)
         if dest != path:
@@ -104,7 +108,7 @@ if __name__ == "__main__":
         output, writer_format, cache_format, exr_dtype = sys.argv[3:7]
         command = sys.argv[7:]
         subprocess.run(command, check=True)
-        extension = "png" if writer_format == "PNG" else "exr"
+        extension = "png" if writer_format in ("PNG", "PNG10") else "exr"
         finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, writer_format != cache_format)
     else:
         fit_frames(

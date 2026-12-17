@@ -6,7 +6,7 @@ from io import BytesIO
 import tarfile
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bpy
 
@@ -34,8 +34,10 @@ def check_windows_update(addon, root):
     windows = runtime.setup_windows
     target = addon.runtime_target.CUDA
     old = root / target.legacy_checkout
+    stale = root / ("backend-" + "0" * 40)
     fixture_files(root, (target.python, target.ffmpeg))
     fixture_files(old, ("infer.py", *runtime.MODEL_FILES, "vfms/cradio/C-RADIOv4-SO400M/config.json"))
+    fixture_files(stale, ("infer.py",))
     ready = root / "ready"
     ready.touch()
     archive = backend_archive(runtime.BACKEND_REVISION)
@@ -63,6 +65,7 @@ def check_windows_update(addon, root):
             with TestCase().assertRaisesRegex(RuntimeError, "CLI failed"):
                 runtime.install(root, target)
             assert runtime.installed_paths(root, target)[1] == old
+            assert stale.is_dir()
             run.side_effect = None
             runtime.install(root, target)
             checkout = runtime.backend_path(root)
@@ -70,6 +73,7 @@ def check_windows_update(addon, root):
             assert ready.read_text() == runtime.BACKEND_REVISION
             assert (checkout / "vfms/cradio/C-RADIOv4-SO400M/config.json").is_file()
             assert runtime.models_present(old)
+            assert not stale.exists()
             assert not any("--package_root" in call.args for call in run.call_args_list)
             dependencies.assert_not_called()
             run.reset_mock()
@@ -99,24 +103,39 @@ def check_targets(addon, root):
           patch.object(addon.torch_backend, "validate_runtime"),
           patch.object(targets, "TARGET", targets.CUDA)):
         assert not addon.setup_ui.update_available()
-        for fmt in ("ZIP", "NONE", "PNG"):
+        for fmt in ("ZIP", "NONE", "PNG", "PNG10"):
             prefs.cache_format = fmt
             config, command, sequences = addon.prepare_analysis(context, node, prefs, root)
             assert config["native_formats"] and not config["native_attention"]
             assert not any(arg.startswith("--mps") or arg.endswith("fit_bake.py") for arg in command)
             assert ("--exr_compression" in command) == (fmt == "NONE")
-            expected = "png" if fmt == "PNG" else "exr"
+            assert ("--png_rgb_bits" in command) == (fmt == "PNG10")
+            if fmt == "PNG10":
+                assert command[command.index("--png_rgb_bits") + 1] == "10"
+            expected = "png" if fmt in ("PNG", "PNG10") else "exr"
             assert command[command.index("--output_format") + 1] == expected
             assert sequences[0].extension == "." + expected
         prefs.keep_model_loaded = True
         config, command, _ = addon.prepare_analysis(context, node, prefs, root)
         assert config["session"] == [str(paths[0]), str(checkout)]
         assert command[0] == str(checkout / "infer.py")
-        previous = root / "backend-4168bc213ac0ec546255decf82c0d307a7b7c898"
-        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
-            assert addon.setup_ui.update_available()
-            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert config["native_formats"] and config["session"][1] == str(previous)
+        assert "--png_rgb_bits" in command
+        for revision in ("b77df40bb346d7fffa99eed817bf4849d1cbc44c",
+                         "4168bc213ac0ec546255decf82c0d307a7b7c898",
+                         "416c342678898110ad85882548ce77639f5060ca"):
+            previous = root / f"backend-{revision}"
+            with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
+                assert addon.setup_ui.update_available()
+                config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+                assert not config["native_formats"] and config["session"][1] == str(previous)
+                assert "--png_rgb_bits" not in command
+                assert command[command.index("--output_format") + 1] == "exr"
+                assert command[command.index("--exr_dtype") + 1] == "float"
+                prefs.cache_format = "PNG"
+                config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+                assert config["native_formats"] and config["session"][1] == str(previous)
+                assert command[command.index("--output_format") + 1] == "png"
+                prefs.cache_format = "PNG10"
         with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], root / "ck", paths[2])):
             assert addon.setup_ui.update_available()
             config, command, _ = addon.prepare_analysis(context, node, prefs, root)
@@ -167,15 +186,19 @@ def check_model_session(addon, root):
         process.poll.return_value = None
         try:
             session.submit(config, ["infer.py", "--input", "first"], {}, root)
-            assert not session.loaded()
+            assert not session.loaded() and not session.will_reuse(config)
             session.finish(process, True)
-            assert session.loaded() and bpy.app.timers.is_registered(session.expire)
+            assert session.loaded() and session.will_reuse(config)
+            assert session.matches(False, None, None, "1", False)
+            assert not session.matches(True, None, None, "1", False)
+            assert bpy.app.timers.is_registered(session.expire)
             session.submit(config, ["infer.py", "--input", "second"], {}, root)
             assert not bpy.app.timers.is_registered(session.expire)
             launch.assert_called_once()
             assert b"second" in process.stdin.write.call_args.args[0]
             session.finish(process, True)
             config["native_attention"] = True
+            assert not session.will_reuse(config)
             session.submit(config, ["infer.py"], {}, root)
             assert launch.call_count == 2
             stop.assert_called_once_with(process)
@@ -187,3 +210,22 @@ def check_model_session(addon, root):
         finally:
             session.finish(process, False)
             session.unload()
+
+    tree, _, node = new_node(addon)
+    addons = bpy.context.preferences.addons
+    entry = addons.new()
+    entry.module = addon.ADDON_ID
+    try:
+        prefs = entry.preferences
+        prefs.show_advanced = True
+        _, cold = addon.analysis_cost(node, bpy.context.scene, prefs, 5, warm=False)
+        _, warm = addon.analysis_cost(node, bpy.context.scene, prefs, 5, warm=True)
+        assert warm == (*cold, "warm")
+        fake_paths = (root / "python", addon.setup_runtime.backend_path(root), root / "ffmpeg")
+        with (patch.object(addon.setup_ui, "managed_paths", return_value=fake_paths) as lookup,
+              patch.object(addon.setup_ui, "runtime_root", return_value=root),
+              patch.object(addon.CorridorKeyPreferences, "layout", Mock(), create=True)):
+            addon.CorridorKeyPreferences.draw(prefs, bpy.context)
+            assert lookup.call_count == 1
+    finally:
+        addons.remove(entry)

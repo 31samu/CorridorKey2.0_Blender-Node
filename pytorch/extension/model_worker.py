@@ -39,18 +39,25 @@ def run_job(directory, argv, strip):
     if not isinstance(infer.load_model, ModelLoader):
         infer.load_model = ModelLoader(infer.load_model)
     sys.argv = argv
-    infer.main()
+    try:
+        infer.main()
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            raise
     model = infer.load_model.model
-    model.cpu()
-    gc.collect()
-    empty_cache(model_device(model))
-    if strip:
+    if model is not None:
+        device = model_device(model)
+        model.cpu()
+        gc.collect()
+        empty_cache(device)
+    config = json.loads((directory / "bake.json").read_text())
+    fmt = config["cache_format"]
+    convert = not config["native_formats"] and fmt != "ZIP"
+    if strip or convert:
         from fit_bake import finish_frames
-        config = json.loads((directory / "bake.json").read_text())
-        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
-        fmt = config["cache_format"]
-        finish_frames(directory / "result", geometry, "png" if fmt == "PNG" else "exr",
-                      fmt, config["exr_dtype"], False)
+        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text()) if strip else None
+        extension = "png" if not convert and fmt in ("PNG", "PNG10") else "exr"
+        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], convert)
 
 
 def main():

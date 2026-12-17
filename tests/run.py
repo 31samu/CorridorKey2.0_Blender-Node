@@ -18,10 +18,10 @@ sys.path[:0] = [str(tests), str(tests.parent)]
 
 from cache import check_cache
 from compositor import check_effects, check_strip, check_render
-from nodes import check_ranges, check_copy, check_inputs, check_cancel
+from nodes import check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel
 from pytorch_runtime import check_model_session, check_targets, check_windows_install, check_windows_update
 
-checks = [check_ranges, check_copy, check_inputs, check_cancel, check_effects, check_strip, check_cache]
+checks = [check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_effects, check_strip, check_cache]
 if "--" in sys.argv and "--render" in sys.argv[sys.argv.index("--") + 1:]:
     checks.append(check_render)
 

@@ -6,7 +6,7 @@
 
 ## Where changes go
 
-- `mlx/extension/` is the default Apple Silicon release source. `pytorch/extension/` is the PyTorch edition for Apple Silicon MPS and experimental Windows CUDA.
+- `pytorch/extension/` is the primary PyTorch edition for Apple Silicon MPS and experimental Windows CUDA. `mlx/extension/` is in maintenance mode for Apple Silicon.
 - During early development, skip migrations for obsolete node layouts unless the user asks for them.
 
 - Put release-facing usage and installation docs in `README.md` and `Setup.md` for each build. Put documentation images in `images/`.

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Per-run cache, diagnostics and timing shared by the standalone editions."""
 
+import json
 import re
+import tempfile
 import shutil
 import time
+from pathlib import Path
 
 
 def cache_estimate(frames, width, height, hint_frames, *, exr_dtype=None, native_pixels=0):
@@ -94,18 +97,67 @@ def failure_message(log, baking):
 
 def duration(seconds):
     minutes, seconds = divmod(max(0, round(seconds)), 60)
-    return f"{minutes}:{seconds:02d}"
+    return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+
+class TimingHistory:
+    """One local sample per setup, ordered from oldest to newest."""
+
+    limit = 50
+
+    def __init__(self, path):
+        self.path = path
+        self.samples = {}
+        if path is None:
+            return
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            for key, startup, rate in rows[-self.limit:]:
+                if (isinstance(key, list) and all(isinstance(v, (str, int)) for v in key)
+                        and all(isinstance(v, (int, float)) and 0 <= v < 1e9 for v in (startup, rate))):
+                    self.samples[tuple(key)] = startup, rate
+        except (OSError, ValueError, TypeError, RecursionError):
+            # A missing or damaged history must never prevent analysis.
+            self.samples.clear()
+
+    def estimate(self, key, frames):
+        sample = self.samples.get(key)
+        if sample is None:
+            return None
+        startup, per_frame = sample
+        return duration(startup + frames * per_frame)
+
+    def record(self, key, frames, timing):
+        elapsed = time.monotonic() - timing.started
+        self.samples.pop(key, None)
+        self.samples[key] = timing.startup, (elapsed - timing.startup) / frames
+        if len(self.samples) > self.limit:
+            self.samples.pop(next(iter(self.samples)))
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            rows = [(k, *sample) for k, sample in self.samples.items()]
+            with tempfile.TemporaryDirectory(dir=self.path.parent) as temp:
+                pending = Path(temp) / "timing.json"
+                pending.write_text(json.dumps(rows), encoding="utf-8")
+                pending.replace(self.path)
+        except OSError as error:
+            print(f"CorridorKey could not save timing history: {error}")
 
 
 class Timing:
     def __init__(self):
         self.started = time.monotonic()
         self.stage = None
+        self.startup = 0.0
         self.current = 0
         self.remaining = None
 
     def observe(self, stage, current, total):
         now = time.monotonic()
+        if self.stage == "loading" and stage != self.stage:
+            self.startup = now - self.since
         if self.stage != stage or current < self.current:
             self.stage = stage
             self.first = self.current = current
@@ -119,8 +171,8 @@ class Timing:
             else:
                 self.remaining = None
 
-    def label(self):
+    def label(self, show_estimate=True):
         text = f"Elapsed {duration(time.monotonic() - self.started)}"
-        if self.remaining is not None and self.remaining >= 1:
+        if show_estimate and self.remaining is not None and self.remaining >= 1:
             text += f" · Stage ~{duration(self.remaining)} left"
         return text

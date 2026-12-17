@@ -49,8 +49,12 @@ def managed_paths():
         return None
 
 
-def update_available():
-    paths = managed_paths()
+_UNSET = object()
+
+
+def update_available(paths=_UNSET):
+    if paths is _UNSET:
+        paths = managed_paths()
     return paths is not None and paths[1] != installer.backend_path(paths[1].parent)
 
 
@@ -60,8 +64,10 @@ def uses_fork(prefs, checkout):
 
 
 def supports_model_reuse(checkout):
-    # Both revisions support the worker protocol, direct writers and fast reconstruction.
+    # These revisions support the worker protocol, direct writers and fast reconstruction.
     return (checkout == installer.backend_path(checkout.parent)
+            or checkout.name == "backend-b77df40bb346d7fffa99eed817bf4849d1cbc44c"
+            or checkout.name == "backend-416c342678898110ad85882548ce77639f5060ca"
             or checkout.name == "backend-4168bc213ac0ec546255decf82c0d307a7b7c898")
 
 
@@ -221,15 +227,17 @@ class CorridorKeySetupCancel(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def draw_setup(layout, prefs):
+def draw_setup(layout, prefs, paths=_UNSET):
+    if paths is _UNSET:
+        paths = managed_paths()
     if failed_log and active_setup is None:
         layout.operator("wm.path_open", text="Open Failed Setup Log", icon="TEXT").filepath = str(failed_log)
     if active_setup is not None:
         layout.label(text=active_setup.message)
         layout.operator(CorridorKeySetupCancel.bl_idname)
-    elif managed_paths() is not None:
+    elif paths is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
-        if update_available():
+        if update_available(paths):
             layout.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
         if prefs.runtime_python or prefs.runtime_checkout or prefs.runtime_ffmpeg:
             layout.label(text="Advanced paths override automatic setup.")
@@ -243,9 +251,10 @@ def draw_setup(layout, prefs):
         pass
 
 
-def draw_native_attention(layout, prefs):
+def draw_native_attention(layout, prefs, paths=_UNSET):
     layout.prop(prefs, "native_attention")
-    paths = managed_paths()
+    if paths is _UNSET:
+        paths = managed_paths()
     if paths is None or prefs.runtime_python or prefs.runtime_checkout:
         return
     build = paths[1] / "corridorkey/native/build"

@@ -10,6 +10,7 @@ from . import runtime_target
 from .runtime_target import BACKEND_NAME
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND, OutputSequence
 
+PNG_FORMATS = ("PNG", "PNG10")
 LINEAR_COLOR_SPACE = "Linear Rec.709"
 PROGRESS_LINE = re.compile(rb"^ +window (\d+)/(\d+) \[", re.MULTILINE)
 
@@ -30,16 +31,18 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     cache_format = config["cache_format"]
     native = config.get("native_formats", False)
     writer_format = cache_format if native else "ZIP"
-    extension = "png" if writer_format == "PNG" else "exr"
+    extension = "png" if writer_format in PNG_FORMATS else "exr"
     command = [
         str(checkout / "infer.py"),
         "--input", config["destination"], "--output_dir", str(output),
         "--output_format", extension, "--outputs", "cutout",
-        "--exr_dtype", "float" if cache_format == "PNG" else config["exr_dtype"],
+        "--exr_dtype", "float" if cache_format in PNG_FORMATS else config["exr_dtype"],
         "--despill_strength", str(config["despill_strength"]),
         "--frame_dir_linear", "--frame_dir_fps", str(fps),
         "--ffmpeg_bin", str(ffmpeg), "--temp_dir", str(output.parent / "scratch"),
     ]
+    if writer_format == "PNG10":
+        command.extend(("--png_rgb_bits", "10"))
     if writer_format == "NONE":
         command.extend(("--exr_compression", "none"))
     if runtime_target.is_mps() and config.get("mps_optimized"):
@@ -77,7 +80,7 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
 def output_sequences(output, cache_format="ZIP"):
     # Two Blender data-blocks read the same RGBA pixels with different alpha
     # handling. Only pre-0.6.3 bake records have a separate RGB sequence.
-    ext = "png" if cache_format == "PNG" else "exr"
+    ext = "png" if cache_format in PNG_FORMATS else "exr"
     folder = output / f"baked-input_cutout_{ext}"
     raw = folder if cache_format is not None else output / "baked-input_fg_exr"
     return (

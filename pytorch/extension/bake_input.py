@@ -34,6 +34,15 @@ def set_plate_format(settings, color_space):
 
 
 def bake(config):
+    # Factory startup loads add-on nodes as NodeUndefined, which outputs black.
+    # Bind their saved trees without importing add-ons or running project scripts.
+    for index, identifier in enumerate(config.get("custom_groups", ())):
+        if bpy.types.Node.bl_rna_get_subclass_py(identifier) is None:
+            group = type(f"BakeGroup{index}", (bpy.types.CompositorNodeCustomGroup,), {
+                "bl_idname": identifier, "bl_label": "Baked Group",
+            })
+            bpy.utils.register_class(group)
+
     scene = bpy.data.scenes[config["scene"]]
     context = config["context"]
     render = scene.render

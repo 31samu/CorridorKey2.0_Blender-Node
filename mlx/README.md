@@ -1,6 +1,6 @@
 # CorridorKey 2.0 with MLX
 
-[Download MLX 0.4.11](corridorkey_mlx_compositor-0.4.11.zip?raw=true) for Blender 5.3 or later on Apple Silicon. Automatic setup requires macOS 26 or later. The add-on runs [Peter Teravskis's MLX port](https://github.com/peterteravskis/corridorkey-v2-mlx) locally.
+[Download MLX 0.4.17](corridorkey_mlx_compositor-0.4.17.zip?raw=true) for Blender 5.3 or later on Apple Silicon. Automatic setup requires macOS 26 or later. The add-on runs [Peter Teravskis's MLX port](https://github.com/peterteravskis/corridorkey-v2-mlx) locally.
 
 Use the node in the scene compositor or in a Sequencer strip’s Compositor modifier. It supports green and blue despill, first-frame and animated alpha hints, and a garbage mask. It exposes the keyed image, matte, despilled and raw foreground, and edges.
 
