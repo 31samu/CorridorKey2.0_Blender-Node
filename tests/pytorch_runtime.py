@@ -4,7 +4,9 @@
 from contextlib import redirect_stdout
 import hashlib
 from io import BytesIO, StringIO
+from pathlib import Path
 import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 from unittest import TestCase
@@ -60,8 +62,14 @@ def check_windows_update(addon, root):
           patch.object(runtime, "run") as run):
         with TestCase().assertRaisesRegex(OSError, "Checksum mismatch"):
             runtime.install(root, target)
+        assert not list(root.glob("*.part"))
         run.assert_not_called()
         assert runtime.installed_paths(root, target)[1] == old
+        with TestCase().assertRaisesRegex(ValueError, "HTTPS"):
+            windows.fetch("http://example.com/file.tar.gz", root / "file.tar.gz", "0" * 64)
+        handler = windows._HttpsRedirectHandler()
+        with TestCase().assertRaisesRegex(ValueError, "HTTPS"):
+            handler.redirect_request(None, None, 302, "Found", {}, "http://example.com/file.tar.gz")
         with patch.object(runtime, "BACKEND_HASH", hashlib.sha256(archive).hexdigest()):
             run.side_effect = fail_verification
             with TestCase().assertRaisesRegex(RuntimeError, "CLI failed"):
@@ -87,6 +95,7 @@ def check_targets(addon, root):
     targets = addon.runtime_target
     assert targets.select_target("darwin", "arm64") == targets.MPS
     assert targets.select_target("win32", "AMD64") == targets.CUDA
+    assert targets.CUDA.supports_strips
     assert targets.select_target("win32", "x86_64", "MPS") is None
     assert targets.select_target("linux", "x86_64") is None
     assert targets.select_target("darwin", "x86_64") is None
@@ -97,7 +106,7 @@ def check_targets(addon, root):
     scene.compositor_effects.new("Keying").node_group = tree
     context = SimpleNamespace(scene=scene, space_data=SimpleNamespace(node_tree=tree))
     prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="", exr_dtype="half",
-                            native_attention=True, fast_reconstruction=True, mps_optimized=True)
+                            native_attention=True, mps_optimized=True)
     node.temporal = "1"
     checkout = addon.setup_runtime.backend_path(root)
     paths = (root / "python", checkout, root / "ffmpeg")
@@ -134,67 +143,38 @@ def check_targets(addon, root):
         _, command, _ = addon.prepare_analysis(context, node, prefs, root)
         assert not {"--hann_chunk", "--hann_stride", "--low_vram"}.intersection(command)
         node.temporal = "1"
-        for revision in ("b77df40bb346d7fffa99eed817bf4849d1cbc44c",
-                         "4168bc213ac0ec546255decf82c0d307a7b7c898",
-                         "416c342678898110ad85882548ce77639f5060ca"):
-            previous = root / f"backend-{revision}"
+        for previous in (root / "backend-5ea6b5377527171eef36712b06154eeae2da509c", root / "ck"):
             with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
                 assert addon.setup_ui.update_available()
                 config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-                assert not config["native_formats"] and config["session"][1] == str(previous)
+                assert "session" not in config and not config.get("native_formats")
+                assert any(arg.endswith("fit_bake.py") for arg in command)
                 assert "--png_rgb_bits" not in command
                 assert command[command.index("--output_format") + 1] == "exr"
                 assert command[command.index("--exr_dtype") + 1] == "float"
-                prefs.cache_format = "PNG"
-                config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-                assert config["native_formats"] and config["session"][1] == str(previous)
-                assert command[command.index("--output_format") + 1] == "png"
-                prefs.cache_format = "PNG10"
-        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], root / "ck", paths[2])):
-            assert addon.setup_ui.update_available()
-            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert "session" not in config
-            assert any(arg.endswith("fit_bake.py") for arg in command)
-        prev_png10 = root / "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
-        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], prev_png10, paths[2])):
-            assert addon.setup_ui.update_available()
-            prefs.cache_format = "PNG10"
-            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert config["native_formats"] and config["session"][1] == str(prev_png10)
-            assert "--png_rgb_bits" in command
     with (patch.object(addon.setup_ui, "managed_paths", return_value=paths),
           patch.object(addon.torch_backend, "validate_runtime"),
           patch.object(targets, "TARGET", targets.MPS)):
         prefs.cache_format = "ZIP"
         prefs.keep_model_loaded = False
         prefs.mps_optimized = True
-        prefs.fast_reconstruction = False
         config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-        assert config["mps_fp16"] and config["fast_reconstruction"]
-        assert "--mps_fp16" in command and "--mps_bf16" not in command
+        assert config["mps_optimized"] and "--mps_fp16" in command
+        assert "--mps_bf16" not in command and "--mps_fast_reconstruction" not in command
         prefs.keep_model_loaded = True
         prefs.cache_format = "PNG10"
         current = addon.inference_options(node, prefs, *paths[:2])
-        assert current["fast_reconstruction"]
-        prior = root / "backend-5ea6b5377527171eef36712b06154eeae2da509c"
-        options = addon.inference_options(node, prefs, paths[0], prior)
-        assert options["mps_fp16"] and options["native_formats"] and options["session"][1] == str(prior)
-        previous = root / "backend-94cf2e2550c464c73efd3cfa0e2e1b879d96f601"
+        assert current["mps_optimized"] and current["native_formats"] and current["session"][1] == str(checkout)
+        previous = root / "backend-5ea6b5377527171eef36712b06154eeae2da509c"
         with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
             assert addon.setup_ui.update_available()
             config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert config["session"][1] == str(previous) and config["fast_reconstruction"]
-            assert "--mps_fp16" in command and "--png_rgb_bits" in command
+            assert "session" not in config and not config.get("mps_optimized")
+            assert "--mps_fp16" not in command and "--mps_bf16" not in command
             assert addon.analysis_cost(node, scene, prefs, 5, current)[1] != addon.analysis_cost(node, scene, prefs, 5, config)[1]
         prefs.mps_optimized = False
         config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-        assert not config["fast_reconstruction"] and "--mps_fp16" not in command
-        prefs.mps_optimized = True
-        prev = root / "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
-        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], prev, paths[2])):
-            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert not config["mps_fp16"] and not config["fast_reconstruction"]
-            assert "--mps_bf16" in command and "--mps_fp16" not in command
+        assert not config["mps_optimized"] and "--mps_fp16" not in command
 
 
 def check_windows_install(addon, root):
@@ -207,12 +187,13 @@ def check_windows_install(addon, root):
         archive.write_bytes(backend_archive(runtime.BACKEND_REVISION))
 
     def bootstrap(directory, target, install_packages):
-        fixture_files(directory, (target.python, target.ffmpeg))
+        fixture_files(directory, (target.python, target.ffmpeg, "pip-cache/torch.whl"))
         install_packages(directory / target.python)
         return directory / target.python, directory / target.ffmpeg
 
     def simulate(*args, **kwargs):
         if "--package_root" in args:
+            assert not (root / "pip-cache").exists()
             assert args[-1] == runtime.MODEL_REVISION
             fixture_files(args[args.index("--package_root") + 1], runtime.MODEL_FILES)
 
@@ -225,9 +206,63 @@ def check_windows_install(addon, root):
     commands = [call.args for call in run.call_args_list]
     assert any("https://download.pytorch.org/whl/cu128" in args and "torch==2.9.1+cu128" in args
                for args in commands)
+    assert any("https://pypi.org/simple" in args and "--extra-index-url" in args
+               and "https://download.pytorch.org/whl/cu128" in args and "torch==2.9.1+cu128" in args
+               for args in commands)
     assert any("torch.cuda.is_available()" in str(args) for args in commands)
     assert runtime.installed_paths(root, target)[1] == runtime.backend_path(root)
     assert runtime.models_present(root / "models")
+
+    # Transient PermissionError during directory rename (e.g. antivirus scan) retries.
+    src = root / "rename-src"
+    dst = root / "rename-dst"
+    src.mkdir()
+    real_rename = Path.rename
+    attempts = 0
+
+    def flaky_rename(self, target_path):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("locked")
+        return real_rename(self, target_path)
+
+    with (patch.object(Path, "rename", flaky_rename),
+          patch.object(windows.time, "sleep")):
+        windows.rename_with_retry(src, dst)
+    assert attempts == 3 and dst.is_dir() and not src.exists()
+
+
+def check_runtime_lock(addon, root):
+    runtime = addon.setup_runtime
+    if sys.platform not in runtime.HOSTS:
+        return
+    # Exercise contention in another process, as with two Blender instances.
+    probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import setup_runtime
+try:
+    with setup_runtime.open_runtime_lock(Path(sys.argv[2]), shared=sys.argv[3] == 'read'):
+        pass
+except RuntimeError as error:
+    assert 'another Blender instance' in str(error)
+    sys.exit(2)
+"""
+
+    def check(mode, expected):
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", probe,
+                                 str(Path(runtime.__file__).parent), str(root), mode], timeout=10)
+        assert result.returncode == expected, (mode, result.returncode)
+
+    with runtime.open_runtime_lock(root, shared=True):
+        check("read", 0)
+        check("write", 2)
+    with runtime.open_runtime_lock(root, shared=False):
+        check("read", 2)
+        check("write", 2)
+    check("write", 0)
 
 
 def check_model_session(addon, root):
@@ -239,13 +274,19 @@ def check_model_session(addon, root):
         process = launch.return_value
         process.poll.return_value = None
         try:
-            session.submit(config, ["infer.py", "--input", "first"], {}, root)
+            job = SimpleNamespace(config=config, baking=False, native_attention=False,
+                                  timing_key=("test",), destination=root)
+            addon.CorridorKeyAnalyze.launch(job, ["infer.py", "--input", "first"])
+            assert job.process is process and job.timing_key == ("test",)
             assert not session.loaded() and not session.will_reuse(config)
             session.finish(process, True)
             assert session.loaded() and session.will_reuse(config)
             assert not session.will_reuse(dict(config, native_attention=True))
             assert bpy.app.timers.is_registered(session.expire)
-            session.submit(config, ["infer.py", "--input", "second"], {}, root)
+            job = SimpleNamespace(config=config, baking=False, native_attention=False,
+                                  timing_key=("test",), destination=root)
+            addon.CorridorKeyAnalyze.launch(job, ["infer.py", "--input", "second"])
+            assert job.process is process and job.timing_key == ("test", "warm")
             assert not bpy.app.timers.is_registered(session.expire)
             launch.assert_called_once()
             assert b"second" in process.stdin.write.call_args.args[0]
@@ -260,6 +301,21 @@ def check_model_session(addon, root):
             session.finish(process, True)
             assert stop.call_count == 2 and not session.loaded()
             assert not bpy.app.timers.is_registered(session.expire)
+            # A reused worker that died before write retries once with a fresh worker.
+            session.submit(config, ["infer.py"], {}, root)
+            session.finish(process, True)
+            process.stdin.write.side_effect = [BrokenPipeError("gone"), None]
+            job = SimpleNamespace(config=config, baking=False, native_attention=False,
+                                  timing_key=("test",), destination=root)
+            addon.CorridorKeyAnalyze.launch(job, ["infer.py", "--input", "retry"])
+            assert job.process is process and job.timing_key == ("test",)
+            assert launch.call_count == 4
+            assert b"retry" in process.stdin.write.call_args.args[0]
+            session.finish(process, False)
+            process.stdin.write.side_effect = BrokenPipeError("still dead")
+            with TestCase().assertRaises(BrokenPipeError):
+                session.submit(config, ["infer.py"], {}, root)
+            process.stdin.write.side_effect = None
         finally:
             session.finish(process, False)
             session.unload()
@@ -280,8 +336,51 @@ def check_model_session(addon, root):
               patch.object(addon.CorridorKeyPreferences, "layout", Mock(), create=True)):
             addon.CorridorKeyPreferences.draw(prefs, bpy.context)
             assert lookup.call_count == 1
+            addon.setup_ui.clear_managed_paths_cache()
+            assert addon.setup_ui.cached_managed_paths(max_age=10.0) == fake_paths
+            assert addon.setup_ui.cached_managed_paths(max_age=10.0) == fake_paths
+            assert lookup.call_count == 2
+            addon.setup_ui.clear_managed_paths_cache()
     finally:
         addons.remove(entry)
+
+    # Setup refuses to start while an analysis job is active, and stop skips exited processes.
+    addon.JOBS[1] = object()
+    try:
+        op = SimpleNamespace(build_native=False, report=Mock())
+        assert addon.setup_ui.CorridorKeySetup.invoke(op, bpy.context, None) == {"CANCELLED"}
+        op.report.assert_called_once()
+    finally:
+        addon.JOBS.clear()
+    exited = Mock(poll=Mock(return_value=0))
+    with patch.object(addon.process_control.os, "killpg") as killpg:
+        addon.process_control.stop(exited)
+        killpg.assert_not_called()
+
+    # Worker moves packed weights back to CPU and clears MPS index caches after each job.
+    from importlib import import_module
+    worker = import_module(addon.__name__ + ".model_worker")
+    fake_model = object()
+    fake_device = SimpleNamespace(type="mps")
+    move_packed = Mock()
+    clear_caches = Mock()
+    empty_cache = Mock()
+    fake_infer = SimpleNamespace(
+        load_model=lambda paths, **opts: fake_model,
+        main=lambda: fake_infer.load_model(None),
+    )
+    fake_modules = {
+        "infer": fake_infer,
+        "corridorkey": SimpleNamespace(),
+        "corridorkey.device": SimpleNamespace(empty_cache=empty_cache, model_device=lambda m: fake_device),
+        "corridorkey.fast_load": SimpleNamespace(move_packed=move_packed),
+        "corridorkey.runtime": SimpleNamespace(_clear_mps_index_caches=clear_caches),
+    }
+    with patch.dict(sys.modules, fake_modules):
+        worker.run_job(root, ["infer.py"], False)
+    move_packed.assert_called_once_with(fake_model, "cpu")
+    clear_caches.assert_called_once_with()
+    empty_cache.assert_called_once_with(fake_device)
 
 
 def check_macos_native_attention(addon, root):

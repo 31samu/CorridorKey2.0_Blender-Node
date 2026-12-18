@@ -46,12 +46,7 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if writer_format == "NONE":
         command.extend(("--exr_compression", "none"))
     if runtime_target.is_mps() and config.get("mps_optimized"):
-        if config.get("mps_fp16"):
-            command.append("--mps_fp16")  # Includes fast loading and fast reconstruction.
-        else:
-            command.append("--mps_bf16")  # Includes fast loading.
-        if config.get("fast_reconstruction"):
-            command.append("--mps_fast_reconstruction")
+        command.append("--mps_fp16")  # Includes fast loading and fast reconstruction.
     if (temporal := config["time_awareness"]) != "AUTO":
         frames = int(temporal)
         command.extend(("--hann_chunk", str(frames), "--hann_stride", str(max(1, frames // 2)), "--low_vram"))
@@ -74,21 +69,19 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if strip or writer_format != cache_format:
         geometry = str(Path(config["destination"]) / "geometry.json") if strip else "-"
         return [
-            str(python), "-I", str(Path(__file__).with_name("fit_bake.py")), "key",
+            str(python), "-I", "-X", "utf8", str(Path(__file__).with_name("fit_bake.py")), "key",
             geometry, str(output), writer_format, cache_format, config["exr_dtype"], *command,
         ]
     return command
 
 
 def output_sequences(output, cache_format="ZIP"):
-    # Two Blender data-blocks read the same RGBA pixels with different alpha
-    # handling. Only pre-0.6.3 bake records have a separate RGB sequence.
+    # Two Blender data-blocks read the same RGBA pixels with different alpha handling.
     ext = "png" if cache_format in PNG_FORMATS else "exr"
     folder = output / f"baked-input_cutout_{ext}"
-    raw = folder if cache_format is not None else output / "baked-input_fg_exr"
     return (
         OutputSequence(KEYED_FRAMES, folder, f".{ext}", "STRAIGHT", LINEAR_COLOR_SPACE),
-        OutputSequence(RAW_FOREGROUND, raw, f".{ext}", "NONE", LINEAR_COLOR_SPACE),
+        OutputSequence(RAW_FOREGROUND, folder, f".{ext}", "NONE", LINEAR_COLOR_SPACE),
     )
 
 

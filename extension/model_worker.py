@@ -46,18 +46,24 @@ def run_job(directory, argv, strip):
             raise
     model = infer.load_model.model
     if model is not None:
+        from corridorkey.fast_load import move_packed
+
         device = model_device(model)
-        model.cpu()
+        move_packed(model, "cpu")
+        if device.type == "mps":
+            from corridorkey.runtime import _clear_mps_index_caches
+
+            _clear_mps_index_caches()
         gc.collect()
         empty_cache(device)
-    config = json.loads((directory / "bake.json").read_text())
-    fmt = config["cache_format"]
-    convert = not config["native_formats"] and fmt != "ZIP"
-    if strip or convert:
+    if strip:
         from fit_bake import finish_frames
-        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text()) if strip else None
-        extension = "png" if not convert and fmt in ("PNG", "PNG10") else "exr"
-        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], convert)
+
+        config = json.loads((directory / "bake.json").read_text())
+        fmt = config["cache_format"]
+        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
+        extension = "png" if fmt in ("PNG", "PNG10") else "exr"
+        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], False)
 
 
 def main():

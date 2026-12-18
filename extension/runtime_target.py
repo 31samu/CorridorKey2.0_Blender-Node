@@ -32,7 +32,7 @@ MPS = RuntimeTarget(
 CUDA = RuntimeTarget(
     system="win32", architectures=("amd64", "x86_64"), gpu="CUDA", folder="cuda-1",
     python="py/python.exe", ffmpeg="ff/bin/ffmpeg.exe", legacy_checkout="ck",
-    wheel_build="cu128",
+    wheel_build="cu128", supports_strips=True,
     gpu_check=(
         "assert torch.version.cuda and torch.cuda.is_available(), 'CUDA unavailable. Check your NVIDIA driver.'; "
         "assert torch.cuda.get_device_capability()[0] >= 8, 'An RTX 30-series or newer GPU is required.'; "

@@ -11,7 +11,7 @@ import sys
 import tarfile
 import tempfile
 
-if __name__ == "__main__":
+if not __package__:
     # Python -I excludes the script directory. Import only from this extension.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import setup_macos
@@ -22,9 +22,9 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4"
+BACKEND_REVISION = "eeeb131751fe4849a7b65012ae9d62cf943f41f6"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "a502eccc22dff1301b0dc32f403ad6295e7cc5068673f364c302596d2c6c6780"
+BACKEND_HASH = "6753eaf8bec6a69bc40dd4856ea2f81a46f85dad6652e2b716206fd5cf62ef82"
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (
@@ -34,6 +34,20 @@ MODEL_FILES = (
     "vfms/cradio/C-RADIOv4-SO400M/model.safetensors",
     "vfms/rvm/pretrain_rvm_small16_256_204031069.npz",
 )
+
+
+def open_runtime_lock(root, *, shared):
+    lock = (root / "setup.lock").open("a+b")
+    try:
+        HOSTS[sys.platform].lock_runtime(lock, shared)
+    except BlockingIOError:
+        lock.close()
+        activity = "setup" if shared else "analysis or setup"
+        raise RuntimeError(f"Wait for CorridorKey {activity} in another Blender instance to finish.") from None
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 def backend_path(root):
@@ -77,8 +91,12 @@ def install_packages(root, checkout, target, python, *extras):
     suffix = f"+{target.wheel_build}" if target.wheel_build else ""
     wheels = (f"torch==2.9.1{suffix}", f"torchvision==0.24.1{suffix}")
     if target.wheel_build:
-        run(*pip, *options, "--index-url", f"https://download.pytorch.org/whl/{target.wheel_build}", *wheels)
-    run(*pip, *options, "--index-url", "https://pypi.org/simple", "-r", requirements, *wheels, *extras)
+        index = f"https://download.pytorch.org/whl/{target.wheel_build}"
+        run(*pip, *options, "--index-url", index, *wheels)
+        run(*pip, *options, "--index-url", "https://pypi.org/simple",
+            "--extra-index-url", index, "-r", requirements, *wheels, *extras)
+    else:
+        run(*pip, *options, "--index-url", "https://pypi.org/simple", "-r", requirements, *wheels, *extras)
     run(*pip, "check")
 
 
@@ -114,6 +132,8 @@ def install(root, target=TARGET):
         else:
             packages = partial(install_packages, root, staged, target)
             python, ffmpeg = host.install_dependencies(root, target, packages)
+            # Free downloaded wheels before fetching ~5 GB of models.
+            shutil.rmtree(root / "pip-cache", ignore_errors=True)
         run(python, "-I", "-c", "import torch; " + target.gpu_check)
 
         # Old installs keep the weights in their original directory. New ones
@@ -134,17 +154,18 @@ def install(root, target=TARGET):
         host.attach_models(staged, checkout, models, previous)
         # Always verify the extracted code, even after a previously interrupted setup.
         # Keep any pre-existing checkout until the replacement passes the checks.
+        rename = getattr(host, "rename_with_retry", Path.rename)
         backup = Path(temporary) / "previous"
         if checkout.exists():
-            checkout.rename(backup)
+            rename(checkout, backup)
         try:
-            staged.rename(checkout)
+            rename(staged, checkout)
             verify_runtime(target.gpu, python, checkout, ffmpeg)
         except BaseException:
             if not staged.exists():
-                checkout.rename(staged)
+                rename(checkout, staged)
             if backup.exists():
-                backup.rename(checkout)
+                rename(backup, checkout)
             raise
 
     archive.unlink(missing_ok=True)
@@ -165,8 +186,7 @@ if __name__ == "__main__":
         raise SystemExit(UNSUPPORTED)
     root = Path(sys.argv[1]).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    with (root / "setup.lock").open("a+b") as lock:
-        HOSTS[TARGET.system].lock_setup(lock)
+    with open_runtime_lock(root, shared=False):
         if "--native-attention" in sys.argv[2:]:
             if TARGET.gpu != "MPS":
                 raise SystemExit("Native attention setup requires Apple Silicon.")

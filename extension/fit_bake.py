@@ -35,11 +35,24 @@ def fit_frames(folder, width, height, quarter_turns, hint=None):
     (folder / "geometry.json").write_text(json.dumps(geometry))
 
 
+def read_frame(path):
+    path_str = str(path)
+    if sys.platform == "win32" and not path_str.isascii():
+        try:
+            data = Path(path_str).read_bytes()
+        except OSError:
+            return None
+        if not data:
+            return None
+        return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    return cv2.imread(path_str, cv2.IMREAD_UNCHANGED)
+
+
 def fit_frame(path, width, height, frame):
     w, h, left, top, turns = frame
     if not turns and (w, h) == (width, height):
         return
-    source = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    source = read_frame(path)
     if source is None:
         raise ValueError(f"Could not read baked frame {path.name}")
     if turns:
@@ -55,7 +68,14 @@ def fit_frame(path, width, height, frame):
 
 def write_frame(path, pixels, params=()):
     temporary = path.with_suffix(f".tmp{path.suffix}")
-    if not cv2.imwrite(str(temporary), pixels, params):
+    temp_str = str(temporary)
+    if sys.platform == "win32" and not temp_str.isascii():
+        ok, encoded = cv2.imencode(temporary.suffix, pixels, list(params))
+        if not ok:
+            raise OSError(f"Could not write frame {path.name}")
+        with open(temp_str, "wb") as stream:
+            stream.write(encoded)
+    elif not cv2.imwrite(temp_str, pixels, params):
         raise OSError(f"Could not write frame {path.name}")
     temporary.replace(path)
 
@@ -81,7 +101,7 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert)
             w, h, left, top, turns = frame
             if not convert and not turns and (h, w) == canvas:
                 continue
-        pixels = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        pixels = read_frame(path)
         if pixels is None:
             raise ValueError(f"Could not read keyed frame {path.name}")
         if frame:
@@ -107,7 +127,8 @@ if __name__ == "__main__":
         geometry = None if sys.argv[2] == "-" else json.loads(Path(sys.argv[2]).read_text())
         output, writer_format, cache_format, exr_dtype = sys.argv[3:7]
         command = sys.argv[7:]
-        subprocess.run(command, check=True)
+        extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        subprocess.run(command, check=True, **extra)
         extension = "png" if writer_format in ("PNG", "PNG10") else "exr"
         finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, writer_format != cache_format)
     else:

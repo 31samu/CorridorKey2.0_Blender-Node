@@ -13,11 +13,8 @@ def check_cache(addon, root):
     node.name = "Key"
     assert node.inputs[addon.DESPILL_STRENGTH].hide
     result = root / "result"
-    if hasattr(addon, "torch_backend"):
-        assert node.inputs[addon.DESPILL_SCREEN].hide
-        sequences = addon.torch_backend.output_sequences(result, "PNG")
-    else:
-        sequences = addon.backend.output_sequences(result)
+    assert node.inputs[addon.DESPILL_SCREEN].hide
+    sequences = addon.torch_backend.output_sequences(result, "PNG")
 
     frame = bpy.data.images.new("Plate", width=4, height=4)
     for folder in {seq.folder for seq in sequences}:
@@ -53,7 +50,7 @@ def check_cache(addon, root):
     addon.CorridorKeyNode.draw_buttons(node, context, layout)
     assert call(text="Bake files missing", icon="ERROR") in layout.label.call_args_list
     operator = SimpleNamespace(node_name=node.name, report=print)
-    with patch.object(addon, "bake_cache_directory") as deletion_check:
+    with patch.object(addon.cache, "bake_cache_directory") as deletion_check:
         assert addon.CorridorKeyClearBake.execute(operator, context) == {"FINISHED"}
         deletion_check.assert_not_called()
     assert not addon.has_bake(node)

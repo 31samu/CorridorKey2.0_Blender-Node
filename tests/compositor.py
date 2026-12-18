@@ -3,6 +3,7 @@
 from importlib import import_module
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import bpy
 
@@ -44,6 +45,22 @@ def check_strip(addon, root):
     config = config_for(addon, node, root)
     assert (config["context"], config["strip"], config["effect"]) == ("strip", strip.name, modifier.name)
     assert (config["first"], config["last"]) == (22, 25)
+    context = SimpleNamespace(scene=bpy.context.scene, space_data=SimpleNamespace(node_tree=node.id_data))
+    checkout = addon.setup_runtime.backend_path(root)
+    paths = (root / "py" / "python.exe", checkout, root / "ff" / "bin" / "ffmpeg.exe")
+    prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="",
+                            cache_format="ZIP", exr_dtype="half", native_attention=False,
+                            mps_optimized=False, keep_model_loaded=False)
+    with (patch.object(addon.runtime_target, "TARGET", addon.runtime_target.CUDA),
+          patch.object(addon.setup_ui, "managed_paths", return_value=paths),
+          patch.object(addon.torch_backend, "validate_runtime")):
+        cuda_cfg, cuda_cmd, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert cuda_cfg["context"] == "strip" and cuda_cfg["python"] == str(paths[0])
+        assert any(arg.endswith("fit_bake.py") for arg in cuda_cmd) and "-X" in cuda_cmd
+        prefs.keep_model_loaded = True
+        warm_cfg, warm_cmd, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert warm_cfg["session"] == [str(paths[0]), str(checkout)]
+        assert warm_cmd[0] == str(checkout / "infer.py")
     before = addon.analysis_inputs(node, bpy.context.scene, config)
     strip.right_handle = 25
     assert addon.analysis_inputs(node, bpy.context.scene, config) != before
@@ -76,13 +93,15 @@ def check_render(addon, root):
         group.nodes.new("NodeGroupOutput").inputs["Matte"].default_value = 1.0
         mask.node_tree = group
         tree.links.new(mask.outputs["Matte"], node.inputs[addon.ALPHA_HINT])
-        config = config_for(addon, node, root)
+        # Use a larger scene render size than the 16x16 plate to ensure baking
+        # keeps the input's own domain instead of scaling it to the canvas.
+        context = SimpleNamespace(scene=bpy.context.scene, space_data=SimpleNamespace(node_tree=node.id_data))
+        config = addon.bake_config(context, node, root, (32, 24))
         assert not config["hint"]["every_frame"] and config["first"] == 11
         assert SavedMask.bl_idname in config["custom_groups"]
     finally:
         bpy.utils.unregister_class(SavedMask)
-    if hasattr(addon, "torch_backend"):
-        config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
+    config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
     worker = import_module(addon.__name__ + ".bake_input")
     try:
         worker.bake(config)
@@ -94,7 +113,31 @@ def check_render(addon, root):
             bpy.utils.unregister_class(restored)
     assert effects[0].node_group != tree and not effects[1].enable_for_render
     assert tree.nodes.get(node.name) and not effects[0].node_group.nodes.get(node.name)
-    suffix = "exr" if hasattr(addon, "torch_backend") else "png"
-    plate = bpy.data.images.load(str(root / "baked-input" / f"000000.{suffix}"))
+    plate = bpy.data.images.load(str(root / "baked-input" / "000000.exr"))
     assert plate.size[:] == (16, 16)
     assert plate.pixels[0] > 0.99 and max(plate.pixels[1:3]) < 0.01
+
+    # Also verify upstream resized inputs, larger-than-canvas sources, and per-frame hints.
+    effects[0].node_group = tree
+    scale = tree.nodes.new("CompositorNodeScale")
+    scale.inputs["Type"].default_value = "Absolute"
+    scale.inputs["X"].default_value = 40
+    scale.inputs["Y"].default_value = 28
+    tree.links.new(source.outputs["Image"], scale.inputs["Image"])
+    tree.links.new(scale.outputs["Image"], node.inputs["Image"])
+    scene_mask = bpy.data.masks.new("SceneMask")
+    mask_node = tree.nodes.new("CompositorNodeMask")
+    mask_node.mask = scene_mask
+    tree.links.new(mask_node.outputs["Mask"], node.inputs[addon.ALPHA_HINT])
+    node.inputs[addon.HINT_FRAMES].default_value = addon.ALL_FRAMES
+    node.custom_range = True
+    node.start_frame, node.bake_end = 11, 12
+    resized_root = root / "resized"
+    resized_root.mkdir()
+    resized_cfg = addon.bake_config(context, node, resized_root, (32, 24))
+    resized_cfg["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
+    worker.bake(resized_cfg)
+    for index in range(2):
+        frame = bpy.data.images.load(str(resized_root / "baked-input" / f"{index:06d}.exr"))
+        matte = bpy.data.images.load(str(resized_root / "matte-hints" / f"{index:06d}.png"))
+        assert frame.size[:] == (40, 28) and matte.size[:] == (40, 28)

@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 id = "corridorkey_pytorch_compositor"
-version = "0.8.2"
+version = "0.8.8"
 name = "CorridorKey PyTorch Node"
 tagline = "Key green- and blue-screen footage with CorridorKey2.0"
-maintainer = "Samuel Kremer (e1samu)"
+maintainer = "Samuel Kremer (31samu)"
 type = "add-on"
 tags = ["Compositing"]
 blender_version_min = "5.3.0"

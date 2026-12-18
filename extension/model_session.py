@@ -19,7 +19,7 @@ _release_after_job = False
 def _session_key(config):
     python, checkout = config["session"]
     return (python, checkout, config["native_attention"], config.get("mps_optimized"),
-            config.get("fast_reconstruction"), config["time_awareness"], config["larger_batches"])
+            config["time_awareness"], config["larger_batches"])
 
 
 def loaded():
@@ -51,30 +51,47 @@ def unload(*, expired=False):
         _process = _key = None
 
 
+def _launch(python, checkout, env, directory):
+    # Capture startup crashes in the launching job's log until the worker redirects fds.
+    with (directory / "analysis.log").open("ab") as log:
+        return subprocess.Popen(
+            [python, "-I", "-B", "-X", "utf8", "-u", str(Path(__file__).with_name("model_worker.py")), checkout],
+            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+            cwd=checkout, env=env, **process_control.launch_options(),
+        )
+
+
 def submit(config, command, env, directory):
     global _process, _key, _busy, _release_after_job
     python, checkout = config["session"]
     key = _session_key(config)
-    if not loaded() or _key != key:
+    reused = loaded() and _key == key
+    if not reused:
         unload()
-        _process = subprocess.Popen(
-            [python, "-I", "-B", "-X", "utf8", "-u", str(Path(__file__).with_name("model_worker.py")), checkout],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
-            cwd=checkout, env=env, **process_control.launch_options(),
-        )
+        _process = _launch(python, checkout, env, directory)
         _key = key
     if bpy.app.timers.is_registered(expire):
         bpy.app.timers.unregister(expire)
-    request = json.dumps([str(directory), command, config["context"] == "strip"])
+    payload = (json.dumps([str(directory), command, config["context"] == "strip"]) + "\n").encode()
     try:
-        _process.stdin.write((request + "\n").encode())
+        _process.stdin.write(payload)
         _process.stdin.flush()
     except OSError:
         unload()
-        raise
+        if not reused:
+            raise
+        reused = False
+        _process = _launch(python, checkout, env, directory)
+        _key = key
+        try:
+            _process.stdin.write(payload)
+            _process.stdin.flush()
+        except OSError:
+            unload()
+            raise
     _busy = True
     _release_after_job = False
-    return _process
+    return _process, reused
 
 
 def finish(process, success):

@@ -15,9 +15,9 @@ def launch_options():
 
 
 def stop(process):
+    if process.poll() is not None:
+        return
     if sys.platform == "win32":
-        if process.poll() is not None:
-            return
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
         try:
             subprocess.run(
@@ -32,5 +32,5 @@ def stop(process):
     else:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass

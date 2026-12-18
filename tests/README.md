@@ -12,7 +12,7 @@ Each check starts with an empty project in the background Blender process. Tests
 
 - `nodes.py` checks new-node defaults, panel expansion, automatic and custom ranges, time estimates, independent node copies, source changes, live controls and cancellation cleanup with a simulated worker.
 - `compositor.py` checks scene effect selection, unrelated trees, strip modifiers and the optional render.
-- `pytorch_runtime.py` simulates Windows setup and upgrades, checks rejected downloads and rollback, and inspects CUDA commands for all four PyTorch cache formats. It also checks reuse, unloading and replacement of a simulated model worker. It uses local fixtures and mocks GPU processes. Checksum warnings in the rejection test are expected.
+- `pytorch_runtime.py` simulates Windows setup and upgrades, checks rejected downloads and rollback, and inspects CUDA commands for all four PyTorch cache formats. It also checks reuse, unloading and replacement of a simulated model worker. It tests runtime locking across processes on macOS and Windows, and checks cold and warm timing after a worker retry. It uses local fixtures and mocks GPU processes. Checksum warnings in the rejection test are expected.
 - `cache.py` saves and reopens a project, moves and restores its cache, removes one frame and checks the warning and safe clearing.
 
 Look for a PASS line per check. A failure stops the run with a traceback and exit code 1. For a new regression, add a function taking `addon, root` to the relevant file and include it in `tests/run.py`.

@@ -1,6 +1,10 @@
 # PyTorch setup
 
-[Download the 0.8.2 test ZIP](corridorkey_pytorch_compositor-0.8.2.zip?raw=true) for Blender 5.3 or later.
+[Download the 0.8.8 test ZIP](corridorkey_pytorch_compositor-0.8.8.zip?raw=true) for Blender 5.3 or later.
+
+### Pre-1.0 compatibility
+
+While CorridorKey is pre-1.0, releases do not keep automatic migrations for older node layouts, old bakes, or older managed backend checkouts. Managed optimizations, native cache formats, and **Keep Model Loaded** target only the pinned backend for the installed extension version. After installing a new ZIP, click **Update MPS Backend** or **Update CUDA Backend** in the add-on preferences. If an older `.blend` file breaks or has an outdated node, clear the bake, delete the node, and add a fresh one.
 
 ### Upgrading from the MPS extension
 
@@ -10,17 +14,17 @@ Reapply your preferences after installation. Existing nodes and their bakes keep
 
 ### Installation
 
-1. In Blender 5.3 or later, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP for this edition. Use Apple Silicon for MPS. For CUDA, use Windows x64, an NVIDIA RTX 30-series or newer GPU, a driver that supports CUDA 12.8, and at least 12 GB of free disk space. The current Windows build is for testing.
-2. Enable **Allow Online Access** in Blender. In **Preferences → Add-ons**, expand the CorridorKey PyTorch add-on and click **Set Up CorridorKey** if the runtime and models are missing. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. The download is several GB. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
-3. In the scene compositor, choose **Add → Keying → CorridorKey2.0 (MPS)** on Mac or **CorridorKey2.0 (CUDA)** on Windows. Connect the footage, set the scene render resolution and percentage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
+1. In Blender 5.3 or later, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP for this edition. Use Apple Silicon for MPS. For CUDA, use Windows x64, an NVIDIA RTX 30-series or newer GPU, NVIDIA driver 570.65 or newer for CUDA 12.8, and at least 20 GB of free disk space. The current Windows build is for testing.
+2. Enable **Allow Online Access** in Blender. In **Preferences → Add-ons**, expand the CorridorKey PyTorch add-on and click **Set Up CorridorKey** if the runtime and models are missing. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. The download is several GB, and steps 2 and 3 can sit on the same status line for several minutes without a progress bar while PyTorch and the models download. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
+3. In the scene compositor or a top-level Sequencer strip compositor modifier, choose **Add → Keying → CorridorKey2.0 (MPS)** on Mac or **CorridorKey2.0 (CUDA)** on Windows. Connect the footage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
 
 ### Updating the managed backend
 
-Install the latest PyTorch ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Existing bakes remain usable.
+Install the latest PyTorch ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/eeeb131751fe4849a7b65012ae9d62cf943f41f6), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Existing bakes remain usable.
 
 On MPS, version 0.7.12 streams weights directly into memory at the precision used for inference. With **Optimize MPS Inference** enabled, low-memory runs can start processing motion while the remaining weights load. No additional model download or setting is needed. [Startup measurements](performance.md#mps-startup-in-0712)
 
-Until the update succeeds, analysis continues with the previous backend. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
+Until the update succeeds, analysis continues with the previous backend. Blender instances can analyze concurrently. Wait for all managed analyses to finish before starting setup or an update. Setup unloads any kept model in the current instance first. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
 
 ### Repeated analyses
 
@@ -32,7 +36,7 @@ Each analysis still bakes the selected frames and uses the current hints and out
 
 With **Custom Range** off, the node displays the detected frames. It follows the selected strip’s trimmed range or the connected Image node’s **Start Frame** and **Frames**, including through reroutes. Stills use one frame. Other connections use the scene range. If a movie shows one frame, check **Frames** on its Image node.
 
-Enable **Custom Range** to edit the start and end frames beside the checkbox. They start at the detected range and retain your edits when you toggle the checkbox. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero. Reopen projects with existing custom bakes to use the saved frames without analyzing again.
+Enable **Custom Range** to edit the start and end frames beside the checkbox. They start at the detected range and retain your edits when you toggle the checkbox. The first and last frames are both included. Outside that range, Image and foreground outputs pass through the original input, Matte uses the input alpha and Edges is zero.
 
 In the add-on preferences, **Show Time Estimate** and **Show Storage Estimate** are independent and off by default. Enable either to show it on **Analyze**.
 
@@ -50,9 +54,9 @@ For Apple Vision Mask, connect its **Matte** output to **Alpha Hint**. **First F
 
 The node prepares scene-linear EXR inputs in Linear Rec.709. The model keys both green and blue screens. Below **Analyze**, set **Screen** to **Green** or **Blue** and adjust **Despill Strength** (default 0.75). Changes update **Image** immediately after baking. Set strength to zero to keep the original foreground colors. **Matte**, **Edges** and **Raw Foreground** stay unchanged.
 
-Blender applies despill during playback. Version 0.6.3 stores raw foreground RGB and the matte together in one RGBA sequence. The two outputs read the same files. Adjusting despill leaves these files unchanged. Older bakes with separate foreground files still work. Existing 0.6.0 nodes with both cached sequences gain the controls when the project reopens. Outside a custom range, **Image** still shows the source.
+Blender applies despill during playback. Version 0.6.3 stores raw foreground RGB and the matte together in one RGBA sequence. The two outputs read the same files. Adjusting despill leaves these files unchanged. Outside a custom range, **Image** still shows the source.
 
-On MPS, you can also add the node in a top-level Sequencer strip compositor modifier. Movie and image strips are keyed at their source resolution. Blender applies the strip transforms and scene scaling during playback. Keep the frame range inside the selected strip.
+Scene compositor bakes keep the connected input’s own resolution without scaling it to the scene canvas. Place a **Scale** or **Crop** node before CorridorKey to analyze at a different size. Upstream **Render Layers**, **Mask**, and **Render Size** scale nodes still follow the scene render resolution and percentage. You can also add the node in a top-level Sequencer strip compositor modifier on both MPS and CUDA. Movie and image strips are keyed at their source resolution. Blender applies the strip transforms and scene scaling during playback. Keep the frame range inside the selected strip.
 
 Expand **Node Defaults** in the add-on preferences to set Time Awareness, Larger Batches on MPS, Screen, Despill Strength, Alpha Hint Confidence, and Hint Frames for newly added nodes. Enable **Custom Range** to start with the scene range or the active strip’s trimmed range. **Expand Additional Outputs** and **Expand Alpha Hint Settings** independently open those panels on new nodes. All three options default to off. Saved nodes keep their own settings.
 
@@ -75,8 +79,7 @@ Expand **Node Defaults** in the add-on preferences to set Time Awareness, Larger
 
 Changes under **Advanced** apply to the next analysis.
 
-- **Optimize MPS Inference** defaults to on. On managed backends from 0.7.11 onward (`--mps_fp16`), it loads checkpoint tensors directly, drops unused prediction heads, runs Stage 1 and Stage 2 in FP16 without autocast, compiles Metal kernels on demand (no Command Line Tools required), skips unused Stage 1 preview heads and includes fast Stage 2 reconstruction automatically. Frozen foundations stay on the BF16-weight path and RoPE periods stay in FP32. Earlier managed checkouts keep using BF16 until you click **Update MPS Backend**. Turn it off to compare with the original loading and precision settings.
-- **Fast Stage 2 Reconstruction** is included automatically with **Optimize MPS Inference** on managed backends from 0.7.11 onward, where the separate checkbox is hidden. On earlier managed checkouts, it remains an optional checkbox beneath **Optimize MPS Inference**. It builds overlapping patches and combines them in 32-bit float. Rounding can affect individual colors and matte values, especially bright highlights. See the [pixel comparisons](performance.md#fast-stage-2-reconstruction).
+- **Optimize MPS Inference** defaults to on. On the current managed backend (`--mps_fp16`), it loads checkpoint tensors directly, drops unused prediction heads, runs Stage 1 and Stage 2 in FP16 without autocast, compiles Metal kernels on demand (no Command Line Tools required), skips unused Stage 1 preview heads, and includes fast Stage 2 reconstruction automatically. Frozen foundations stay on the BF16-weight path and RoPE periods stay in FP32. Fast Stage 2 reconstruction builds overlapping patches and combines them in 32-bit float; rounding can affect individual colors and matte values, especially bright highlights. See the [pixel comparisons](performance.md#fast-stage-2-reconstruction). Turn **Optimize MPS Inference** off to compare with the original loading and precision settings.
 - On macOS 15 or later, setup and backend updates automatically compile and verify the optional `MPSGraph` attention kernel when Apple's Command Line Tools are already installed, and reuse it when unchanged. On a first build, setup turns on **Use Native MPSGraph Attention**, which speeds up inference and lowers peak memory compared with PyTorch's unfused full-spatial attention. If the Command Line Tools are missing or the build fails, setup skips it quietly and leaves **Build Native Attention** (or **Rebuild Native Attention**) under **Advanced** preferences so you can build it manually after running `xcode-select --install`. You can turn **Use Native MPSGraph Attention** off to compare mattes with the standard PyTorch path. The runtime also uses the standard path if the optional library is unavailable or incompatible.
 - **Larger Batches** is available with **Single Frame**, **Four Frames**, and **Custom**. It increases some internal batch sizes without changing the model, resolution, or frame window. Larger batches can use more memory. If a shot runs out of memory, clear the option and analyze again. **Automatic** continues to choose its own batch sizes.
 
@@ -86,7 +89,7 @@ Use **Advanced → Custom Paths** to override the cache folder or select your ow
 
 In the add-on preferences, **Delete Cache Files on Clear Bake** and **Delete Cache Files on Node Deletion** are independent and off by default. Each removes the remaining cache for that bake unless this project still uses it or the folder contains unrecognized files. Undo cannot restore deleted files. Leave these options off if other projects need the same bake.
 
-The optional MB or GB estimate on **Analyze** counts uncompressed input, hint and output frames. A connected **Alpha Hint** with positive confidence adds one temporary 16-bit RGB image for **First Frame** or one per analyzed frame for **All Frames**. Each costs six bytes per pixel before PNG compression. Scene bakes use the render resolution after applying the resolution percentage. MPS strip bakes use the strip’s native dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
+The optional MB or GB estimate on **Analyze** counts uncompressed input, hint and output frames. A connected **Alpha Hint** with positive confidence adds one temporary 16-bit RGB image for **First Frame** or one per analyzed frame for **All Frames**. Each costs six bytes per pixel before PNG compression. Scene bakes use the connected Image or Movie Clip dimensions when directly linked (including through reroutes) and fall back to the render resolution after applying the resolution percentage for other inputs. Strip bakes use the strip’s native dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
 
 If the node reports **Bake files missing**, restore the cache to its original location or choose **Clear Bake** and then **Analyze**. The node checks each sequence’s first and displayed frames. While the warning is visible, **Clear Bake** leaves any remaining files in place.
 

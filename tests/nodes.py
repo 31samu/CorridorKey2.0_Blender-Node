@@ -95,8 +95,7 @@ def check_inputs(addon, root):
 
     before = snapshot()
     node.inputs[addon.GARBAGE_MASK].default_value = 0.25
-    if hasattr(addon, "DESPILL_SCREEN"):
-        node.inputs[addon.DESPILL_STRENGTH].default_value = 0.2
+    node.inputs[addon.DESPILL_STRENGTH].default_value = 0.2
     assert snapshot() == before
     source.frame_offset += 1
     assert snapshot() != before
@@ -118,7 +117,7 @@ def check_cancel(addon, root):
     key = addon.node_key(node)
     node.name = "Renamed Key"
     assert addon.node_key(node) == key and addon.find_node(key) == node
-    job = SimpleNamespace(node_key=key, destination=root,
+    job = SimpleNamespace(node_key=key, runtime_lock=Mock(), destination=root,
                           request_cancel=Mock(), process=Mock(), window_manager=Mock(),
                           timer=object(), report=Mock())
     job.process.poll.return_value = -9
@@ -126,10 +125,24 @@ def check_cancel(addon, root):
     addon.sync_analysis_controls(node.node_tree, running=True)
     addon.CorridorKeyAnalyze.cancel(job, None)
     job.request_cancel.assert_called_once()
+    job.runtime_lock.close.assert_called_once()
     job.window_manager.event_timer_remove.assert_called_once_with(job.timer)
     assert not addon.JOBS and not result.exists() and log.is_file()
     output = next(n for n in node.node_tree.nodes if n.type == "GROUP_OUTPUT")
     assert output.inputs[addon.ANALYSIS_SETTINGS].is_linked
+
+    # Noisy logs without a window line must not reset progress back to loading once past prep.
+    log.write_bytes(b"warning\n" * 100)
+    progress_job = SimpleNamespace(
+        log=log, baking=False, timing=addon.analysis.Timing(),
+        progress=0.5, message="2/3 · Analyzing windows 2/4", area=None,
+        exported=0, frame_count=4, config={"native_formats": True},
+        sequences=addon.torch_backend.output_sequences(root / "result"),
+        destination=root,
+    )
+    progress_job.timing.stage = 2
+    addon.CorridorKeyAnalyze.read_progress(progress_job)
+    assert progress_job.message == "2/3 · Analyzing windows 2/4"
 
 
 def check_estimate(addon, root):
@@ -163,3 +176,21 @@ def check_estimate(addon, root):
     assert history.estimate(key, 5) == "25s"
     path.write_text("invalid")
     assert not analysis.TimingHistory(path).samples
+
+    # Scene compositor estimates follow a directly linked image's size and fall back to render size.
+    tree, source, node = new_node(addon)
+    scene = bpy.context.scene
+    scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
+    prefs = SimpleNamespace(cache_format="ZIP", exr_dtype="half", native_attention=False)
+    _, direct_key = addon.analysis_cost(node, scene, prefs, 5, {})
+    assert direct_key[:2] == (16, 16)
+    reroute = tree.nodes.new("NodeReroute")
+    tree.links.new(source.outputs["Image"], reroute.inputs[0])
+    tree.links.new(reroute.outputs[0], node.inputs["Image"])
+    _, reroute_key = addon.analysis_cost(node, scene, prefs, 5, {})
+    assert reroute_key[:2] == (16, 16)
+    scale = tree.nodes.new("CompositorNodeScale")
+    tree.links.new(source.outputs["Image"], scale.inputs["Image"])
+    tree.links.new(scale.outputs["Image"], node.inputs["Image"])
+    _, scaled_key = addon.analysis_cost(node, scene, prefs, 5, {})
+    assert scaled_key[:2] == (1920, 1080)

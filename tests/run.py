@@ -20,7 +20,8 @@ from cache import check_cache
 from compositor import check_effects, check_strip, check_render
 from nodes import check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel
 from pytorch_runtime import (
-    check_macos_native_attention, check_model_session, check_targets, check_windows_install, check_windows_update,
+    check_macos_native_attention, check_model_session, check_runtime_lock, check_targets,
+    check_windows_install, check_windows_update,
 )
 
 checks = [check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_effects, check_strip, check_cache]
@@ -31,7 +32,8 @@ if "--" in sys.argv and "--render" in sys.argv[sys.argv.index("--") + 1:]:
 warnings.filterwarnings("error", category=DeprecationWarning, module=r"extension(\.|$)")
 addon = importlib.import_module("extension")
 extra = [
-    check_model_session, check_targets, check_windows_install, check_windows_update, check_macos_native_attention,
+    check_model_session, check_runtime_lock, check_targets,
+    check_windows_install, check_windows_update, check_macos_native_attention,
 ]
 for check in checks + extra:
     bpy.ops.wm.read_factory_settings(use_empty=True)

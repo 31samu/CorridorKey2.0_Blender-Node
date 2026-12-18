@@ -65,13 +65,11 @@ def unpack(archive, destination, relative_root):
     shutil.rmtree(staging)
 
 
-def lock_setup(lock):
+def lock_runtime(lock, shared):
     import fcntl
 
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit("Setup is already running in another Blender window.") from None
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    fcntl.flock(lock, mode | fcntl.LOCK_NB)
 
 
 def attach_models(staged, checkout, models, previous):

@@ -33,6 +33,19 @@ def set_plate_format(settings, color_space):
         raise ValueError(f"The color configuration must provide {color_space} for CorridorKey input.")
 
 
+def add_file_output(tree, directory, save_as_render, socket, item_name):
+    node = tree.nodes.new("CompositorNodeOutputFile")
+    node.directory = str(directory)
+    node.file_name = ""
+    node.use_file_extension = True
+    node.save_as_render = save_as_render
+    node.format.media_type = "IMAGE"
+    node.format.color_management = "OVERRIDE"
+    item = node.file_output_items.new("RGBA", item_name)
+    tree.links.new(socket, node.inputs[0])
+    return node, item
+
+
 def bake(config):
     # Factory startup loads add-on nodes as NodeUndefined, which outputs black.
     # Bind their saved trees without importing add-ons or running project scripts.
@@ -96,17 +109,18 @@ def bake(config):
     if output is None or not output.inputs or output.inputs[0].type != "RGBA":
         raise ValueError("The compositor tree needs an active Group Output with Image as its first socket.")
     image_input = output.inputs[0]
-    if context == "strip":
-        # The Sequencer places the strip on the scene canvas using its existing
-        # transforms. Shrinking that canvas first can cut off the strip.
-        tree.links.new(source, output.inputs[0])
-    else:
-        scale = tree.nodes.new("CompositorNodeScale")
-        scale.inputs["Type"].default_value = "Render Size"
-        scale.inputs["Frame Type"].default_value = "Fit"
-        tree.links.new(source, scale.inputs["Image"])
-        tree.links.new(scale.outputs["Image"], output.inputs[0])
-        image_input = scale.inputs["Image"]
+    tree.links.new(source, image_input)
+    color_space = config["linear_color_space"]
+    destination = Path(config["destination"])
+    destination.mkdir()
+    plate_item = None
+    hint_output = hint_item = None
+    if context != "strip":
+        # File Output writes the connected socket's own domain without scaling
+        # it to the scene canvas, while render resolution stays intact for
+        # upstream Render Layers, Mask, or Render Size Scale nodes.
+        plate_output, plate_item = add_file_output(tree, destination, False, source, "000000")
+        set_plate_format(plate_output.format, color_space)
     hint = config.get("hint")
     if hint:
         hint_path = Path(hint["path"])
@@ -120,6 +134,19 @@ def bake(config):
         hint_value.inputs[1].default_value = 1
         hint_value.use_clamp = True
         tree.links.new(hint_socket, hint_value.inputs[0])
+        if context != "strip":
+            # Sample the hint onto the plate's domain so constant values and
+            # scene-sized masks match the baked frame dimensions.
+            hint_domain = tree.nodes.new("CompositorNodeSetAlpha")
+            hint_domain.inputs["Type"].default_value = "Replace Alpha"
+            tree.links.new(source, hint_domain.inputs["Image"])
+            tree.links.new(hint_value.outputs[0], hint_domain.inputs["Alpha"])
+            hint_alpha = tree.nodes.new("CompositorNodeSeparateColor")
+            tree.links.new(hint_domain.outputs["Image"], hint_alpha.inputs["Image"])
+            hint_dir = hint_path if hint_sequence else hint_path.parent
+            hint_name = "000000" if hint_sequence else hint_path.stem
+            hint_output, hint_item = add_file_output(tree, hint_dir, True, hint_alpha.outputs["Alpha"], hint_name)
+            set_hint_format(hint_output.format)
     tree.nodes.remove(target)
 
     if context != "strip" and scene.camera is None:
@@ -142,15 +169,13 @@ def bake(config):
     # The project copy may be set to video, which only allows FFmpeg.
     settings.media_type = "IMAGE"
     settings.color_management = "OVERRIDE"
-    color_space = config["linear_color_space"]
     set_plate_format(settings, color_space)
 
-    destination = Path(config["destination"])
-    destination.mkdir()
     first, last = config["first"], config["last"]
     quarter_turns = []
     for index, frame in enumerate(range(first, last + 1)):
         scene.frame_set(frame)
+        output_path = destination / f"{index:06d}.exr"
         if context == "strip":
             # Apply right-angle rotation before inference and undo it on the cutout.
             angle = strip.transform.rotation
@@ -159,33 +184,44 @@ def bake(config):
             strip.transform.scale_x = strip.transform.scale_y = 1
             strip.transform.offset_x = strip.transform.offset_y = strip.transform.rotation = 0
             strip.crop.min_x = strip.crop.max_x = strip.crop.min_y = strip.crop.max_y = 0
-        output_path = destination / f"{index:06d}.exr"
-        render.filepath = str(output_path)
-        bpy.ops.render.render(write_still=True, scene=scene.name)
-        if hint and (hint_sequence or index == 0):
-            matte_path = hint_path / f"{index:06d}.png" if hint_sequence else hint_path
-            tree.links.new(hint_value.outputs[0], image_input)
-            set_hint_format(settings)
-            render.filepath = str(matte_path)
+            render.filepath = str(output_path)
             bpy.ops.render.render(write_still=True, scene=scene.name)
-            if not matte_path.is_file():
-                raise RuntimeError(f"Blender did not bake the matte hint for frame {frame}.")
-            set_plate_format(settings, color_space)
-            tree.links.new(source, image_input)
-        if context == "strip":
+            if hint and (hint_sequence or index == 0):
+                matte_path = hint_path / f"{index:06d}.png" if hint_sequence else hint_path
+                tree.links.new(hint_value.outputs[0], image_input)
+                set_hint_format(settings)
+                render.filepath = str(matte_path)
+                bpy.ops.render.render(write_still=True, scene=scene.name)
+                if not matte_path.is_file():
+                    raise RuntimeError(f"Blender did not bake the matte hint for frame {frame}.")
+                set_plate_format(settings, color_space)
+                tree.links.new(source, image_input)
             strip.transform.rotation = angle
+        else:
+            plate_item.name = f"{index:06d}"
+            write_hint = bool(hint and (hint_sequence or index == 0))
+            if hint_output is not None:
+                hint_output.mute = not write_hint
+                if write_hint and hint_sequence:
+                    hint_item.name = f"{index:06d}"
+            bpy.ops.render.render(write_still=False, scene=scene.name)
+            if write_hint:
+                matte_path = hint_path / f"{index:06d}.png" if hint_sequence else hint_path
+                if not matte_path.is_file():
+                    raise RuntimeError(f"Blender did not bake the matte hint for frame {frame}.")
         if not output_path.is_file():
             raise RuntimeError(f"Blender did not bake frame {frame}.")
         print(f"Bake {index + 1}/{last - first + 1}", flush=True)
 
     if context == "strip":
-        print(f"Preparing native strip frames ({render.resolution_x} × {render.resolution_y})", flush=True)
+        print(f"Preparing native strip frames ({render.resolution_x} x {render.resolution_y})", flush=True)
+        extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         subprocess.run([
-            config["python"], "-I", str(Path(__file__).with_name("fit_bake.py")),
+            config["python"], "-I", "-X", "utf8", str(Path(__file__).with_name("fit_bake.py")),
             str(destination), str(render.resolution_x), str(render.resolution_y),
             *([hint["path"]] if hint else []),
-        ], input=json.dumps(quarter_turns), text=True, check=True)
+        ], input=json.dumps(quarter_turns), text=True, check=True, **extra)
 
 
 if __name__ == "__main__":
-    bake(json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text()))
+    bake(json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text(encoding="utf-8")))

@@ -5,17 +5,19 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 import bpy
 
-from . import process_control, runtime_target, setup_macos, setup_runtime as installer
+from . import model_session, process_control, runtime_target, setup_macos, setup_runtime as installer
 from .runtime_target import BACKEND_NAME, UNSUPPORTED
 
 ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/nikopueringer/CorridorKey2.0/blob/main/LICENSE"
 active_setup = None
 failed_log = None
+_paths_cache = None
 
 
 def runtime_root(create=False):
@@ -42,11 +44,29 @@ def runtime_root(create=False):
     return Path(path)
 
 
+def clear_managed_paths_cache():
+    global _paths_cache
+    _paths_cache = None
+
+
 def managed_paths():
     try:
         return installer.installed_paths(runtime_root(), runtime_target.TARGET)
     except OSError:
         return None
+
+
+def cached_managed_paths(max_age=2.0):
+    global _paths_cache
+    now = time.monotonic()
+    if _paths_cache is None or now - _paths_cache[0] >= max_age:
+        _paths_cache = (now, managed_paths())
+    return _paths_cache[1]
+
+
+def analysis_running():
+    addon = sys.modules.get(ADDON_ID)
+    return bool(addon and addon.JOBS)
 
 
 _UNSET = object()
@@ -60,24 +80,7 @@ def update_available(paths=_UNSET):
 
 def uses_fork(prefs, checkout):
     return (not prefs.runtime_checkout and not prefs.runtime_python
-            and checkout.name.startswith("backend-"))
-
-
-def supports_fp16(checkout):
-    return checkout.name in (
-        installer.backend_path(checkout.parent).name,
-        "backend-5ea6b5377527171eef36712b06154eeae2da509c",
-        "backend-94cf2e2550c464c73efd3cfa0e2e1b879d96f601",
-    )
-
-
-def supports_model_reuse(checkout):
-    # These revisions support the worker protocol, direct writers and fast reconstruction.
-    return (supports_fp16(checkout)
-            or checkout.name == "backend-35f9f360e1e7db52a5e94f2c9f4aa218ad84b447"
-            or checkout.name == "backend-b77df40bb346d7fffa99eed817bf4849d1cbc44c"
-            or checkout.name == "backend-416c342678898110ad85882548ce77639f5060ca"
-            or checkout.name == "backend-4168bc213ac0ec546255decf82c0d307a7b7c898")
+            and checkout.name == installer.backend_path(checkout.parent).name)
 
 
 def analysis_paths(prefs):
@@ -115,6 +118,9 @@ class CorridorKeySetup(bpy.types.Operator):
         return cls.bl_description
 
     def invoke(self, context, event):
+        if analysis_running():
+            self.report({"WARNING"}, "Wait for analysis to finish before changing the runtime.")
+            return {"CANCELLED"}
         if self.build_native:
             return self.execute(context)
         if not bpy.app.online_access:
@@ -128,12 +134,15 @@ class CorridorKeySetup(bpy.types.Operator):
         self.layout.label(text="Downloads Python, PyTorch, FFmpeg, and the model files.")
         self.layout.label(text="The download is several GB and is shared across resolutions.")
         if BACKEND_NAME == "CUDA":
-            self.layout.label(text="Allow 12 GB free. Requires an RTX 30-series or newer GPU.")
+            self.layout.label(text="Allow 20 GB free. Requires an RTX 30-series or newer GPU.")
         self.layout.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
 
     def execute(self, context):
         global active_setup
         if active_setup is not None or (not self.build_native and not bpy.app.online_access):
+            return {"CANCELLED"}
+        if analysis_running():
+            self.report({"WARNING"}, "Wait for analysis to finish before changing the runtime.")
             return {"CANCELLED"}
         if runtime_target.TARGET is None:
             self.report({"ERROR"}, UNSUPPORTED)
@@ -141,6 +150,7 @@ class CorridorKeySetup(bpy.types.Operator):
         if self.build_native and not runtime_target.is_mps():
             self.report({"ERROR"}, "Native attention setup requires Apple Silicon.")
             return {"CANCELLED"}
+        model_session.unload()
         try:
             root = runtime_root(create=True)
             label = "native-attention" if self.build_native else "setup"
@@ -177,6 +187,7 @@ class CorridorKeySetup(bpy.types.Operator):
             self.read_progress()
             return {"PASS_THROUGH"}
         self.finish()
+        clear_managed_paths_cache()
         failed_log = None
         if self.cancelled:
             return {"CANCELLED"}
@@ -244,7 +255,7 @@ class CorridorKeySetupCancel(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def draw_setup(layout, prefs, paths=_UNSET):
+def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
     if paths is _UNSET:
         paths = managed_paths()
     if failed_log and active_setup is None:
@@ -255,11 +266,16 @@ def draw_setup(layout, prefs, paths=_UNSET):
     elif paths is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
         if update_available(paths):
-            layout.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
+            row = layout.row()
+            row.enabled = not busy
+            row.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
         if prefs.runtime_python or prefs.runtime_checkout or prefs.runtime_ffmpeg:
             layout.label(text="Advanced paths override automatic setup.")
     elif not (prefs.runtime_python and prefs.runtime_checkout):
-        layout.operator(CorridorKeySetup.bl_idname)
+        row = layout.row()
+        row.enabled = not busy
+        row.operator(CorridorKeySetup.bl_idname)
+    layout.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
     try:
         root = runtime_root()
         if root.is_dir():
@@ -268,7 +284,7 @@ def draw_setup(layout, prefs, paths=_UNSET):
         pass
 
 
-def draw_native_attention(layout, prefs, paths=_UNSET):
+def draw_native_attention(layout, prefs, paths=_UNSET, *, busy=False):
     layout.prop(prefs, "native_attention")
     if paths is _UNSET:
         paths = managed_paths()
@@ -276,7 +292,7 @@ def draw_native_attention(layout, prefs, paths=_UNSET):
         return
     installed = setup_macos.native_attention_installed(paths[1])
     row = layout.row()
-    row.enabled = active_setup is None
+    row.enabled = active_setup is None and not busy
     text = "Rebuild Native Attention" if installed else "Build Native Attention"
     row.operator(CorridorKeySetup.bl_idname, text=text).build_native = True
     if not installed:

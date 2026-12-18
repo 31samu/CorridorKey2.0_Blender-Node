@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Per-run cache, diagnostics and timing shared by the standalone editions."""
+"""Per-run cache, diagnostics and timing."""
 
 import json
 import re
@@ -9,17 +9,12 @@ import time
 from pathlib import Path
 
 
-def cache_estimate(frames, width, height, hint_frames, *, exr_dtype=None, native_pixels=0):
+def cache_estimate(frames, width, height, hint_frames, *, exr_dtype="half"):
     """Uncompressed plate, hint and output bytes. Scratch and compression vary."""
     pixels = width * height
-    if exr_dtype:
-        # RGB float input and one RGBA output shared by the image and foreground.
-        frame_bytes = pixels * (12 + 4 * (2 if exr_dtype == "half" else 4))
-    else:
-        # RGB16 plate, RGBA16 cutout and two RGB16 foregrounds. Strip
-        # processing temporarily holds native frames before fitting/restoring.
-        frame_bytes = 6 * pixels + 20 * max(pixels, native_pixels)
-    return frames * frame_bytes + hint_frames * 6 * max(pixels, native_pixels)
+    # RGB float input and one RGBA output shared by the image and foreground.
+    frame_bytes = pixels * (12 + 4 * (2 if exr_dtype == "half" else 4))
+    return frames * frame_bytes + hint_frames * 6 * pixels
 
 
 def size_label(size):

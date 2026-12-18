@@ -1,6 +1,6 @@
 # CorridorKey performance
 
-**PyTorch 0.7.12 analyzed 16 frames at 720p in 28.80 s with native MPSGraph and 33.33 s with PyTorch attention.** The [Blender benchmark](#standard-blender-benchmark) includes input baking, model loading, inference, export and result loading on a 16 GB Apple M1 Pro.
+**PyTorch 0.8.2 analyzed 16 frames at 720p in 27.72 s with native MPSGraph and 32.61 s with PyTorch attention.** The [Blender benchmark](#standard-blender-benchmark) includes input baking, model loading, inference, export and result loading on a 16 GB Apple M1 Pro.
 
 [0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
 
@@ -119,7 +119,7 @@ In 0.7.12, motion processing starts while the stage weights load. The preparatio
 
 Blender 5.3.0 · Apple M1 Pro · 16 GB unified memory · 16 frames at 25 fps
 
-Times are **medians of three timed bakes** after one warm-up. The 0.7.11 and 0.7.12 runs used fresh workers with Keep Model Loaded off. [Model reuse](#mps-version-comparison) was tested separately. [Release settings](#release-settings)
+Times are **medians of three timed bakes** after one warm-up. Versions 0.7.11, 0.7.12 and 0.8.2 used fresh workers with Keep Model Loaded off. [Model reuse](#mps-version-comparison) was tested separately. [Release settings](#release-settings)
 
 - **Analyze** includes baking in Blender, running the backend and loading results.
 - **Backend** measures the part of Analyze from worker launch to exit.
@@ -131,8 +131,10 @@ PyTorch 2.9.1 · FP16 stages from 0.7.11 onward, BF16 in earlier versions · 128
 
 | Version | Settings | Analyze | Per frame | Backend | Peak |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 0.7.12 | Larger Batches, Fast Stage 2, Native MPSGraph | **28.80 s** | 1.80 s | 26.36 s | 5.70 GiB |
-| 0.7.12 | Larger Batches, Fast Stage 2, PyTorch attention | **33.33 s** | 2.08 s | 30.93 s | 5.80 GiB |
+| 0.8.2 | Larger Batches, Fast Stage 2, Native MPSGraph | **27.72 s** | 1.73 s | 25.98 s | 3.49 GiB |
+| 0.8.2 | Larger Batches, Fast Stage 2, PyTorch attention | **32.61 s** | 2.04 s | 30.56 s | 3.50 GiB |
+| 0.7.12 | Larger Batches, Fast Stage 2, Native MPSGraph | 28.80 s | 1.80 s | 26.36 s | 5.70 GiB |
+| 0.7.12 | Larger Batches, Fast Stage 2, PyTorch attention | 33.33 s | 2.08 s | 30.93 s | 5.80 GiB |
 | 0.7.11 | Larger Batches, Fast Stage 2, native MPSGraph | 35.64 s | 2.23 s | 33.17 s | 4.85 GiB |
 | 0.7.11 | Larger Batches, Fast Stage 2, PyTorch attention | 40.73 s | 2.55 s | 38.48 s | 5.76 GiB |
 | 0.7.2 | Optimized, Larger Batches, Fast Stage 2 | 56.94 s | 3.56 s | 54.59 s | 5.58 GiB |
@@ -145,6 +147,8 @@ PyTorch 2.9.1 · FP16 stages from 0.7.11 onward, BF16 in earlier versions · 128
 | 0.5.1 | Native attention | 85.69 s | 5.36 s | 83.30 s | 7.41 GiB |
 | 0.5.1 | Stock, Four Frames | 98.43 s | 6.15 s | 93.86 s | 7.46 GiB |
 | 0.5.1 | Stock | 98.42 s | 6.15 s | 95.86 s | 7.41 GiB |
+
+The packaged 0.8.2 extension used [backend `453e095`](https://github.com/31samu/CorridorKey2.0/commit/453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4) on macOS 27.2.1 with Python 3.12.16. Both modes used [the standard clip and frame range](#standard-test-for-future-runs) with a one-frame window and stride. Peak backend memory fell from 5.70 to 3.49 GiB with native MPSGraph and from 5.80 to 3.50 GiB with PyTorch attention compared with 0.7.12.
 
 **0.7.2 runs** · Warm-up 57.978 s · Timed runs 57.092, 56.691, 56.937 s
 
@@ -174,6 +178,8 @@ MLX 0.4.3 took 11.4% longer with Four Frames at 720p and 11.6% longer at 1536 ×
 
 - **MPS 0.7.12 · PyTorch attention.** Warm-up took 32.800 s. The three timed bakes took 31.727, 33.506, 33.327 s.
 - **MPS 0.7.12 · Native MPSGraph.** Warm-up took 29.004 s. The three timed bakes took 28.800, 29.015, 28.608 s.
+- **MPS 0.8.2 · PyTorch attention.** Warm-up took 34.692 s. The three timed bakes took 34.785, 32.511, 32.611 s.
+- **MPS 0.8.2 · Native MPSGraph.** Warm-up took 28.951 s. The three timed bakes took 27.263, 27.940, 27.717 s.
 
 #### Test notes
 
@@ -236,6 +242,8 @@ Each row uses its own baseline. The changes overlap, so their savings cannot be 
 | [GPU resizing](#mps-area-resize) or [cached input views](#mps-fork-verification) | GPU resizing tied the existing code at best. Cached views used 180 MiB for a 1.10 s difference in one run. |
 
 ## Output verification
+
+**0.8.2 on MPS.** All 128 ZIP half-float RGBA EXRs from the eight standard bakes, including warm-ups, matched the 0.7.12 reference for their attention mode by SHA-256. Each native worker logged `Failed to import MPS module` 23 times, reported native MPSGraph enabled and completed all 16 frames.
 
 **0.7.12 on MPS.** All 192 ZIP half-float EXRs from the eight standard bakes (including warm-ups) and four model reuse bakes matched their 0.7.11 counterparts by SHA-256 within each attention mode. Each native worker logged `Failed to import MPS module` at startup. The logs also confirmed that native MPSGraph was enabled, and all bakes finished.
 
