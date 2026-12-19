@@ -138,9 +138,17 @@ def analysis_inputs(node, scene, config):
     return settings, values, links
 
 
-def custom_group_types(tree):
+def custom_group_types(stack, target):
     """The factory-startup worker needs the type IDs to evaluate saved group trees."""
-    pending = [tree]
+    # The bake keeps earlier effects/modifiers and disables everything later.
+    pending = []
+    for item in stack:
+        group = getattr(item, "node_group", None)
+        if group:
+            pending.append(group)
+        if item == target:
+            break
+
     seen = set()
     types = set()
     while pending:
@@ -169,7 +177,6 @@ def bake_config(context, node, destination, bake_size):
     if last < first:
         raise ValueError("End Frame must be at or after Start Frame.")
     config = {
-        "custom_groups": custom_group_types(tree),
         "scene": scene.name, "node": node.name, "first": first,
         "last": last,
         "destination": str(destination / "baked-input"),
@@ -194,10 +201,12 @@ def bake_config(context, node, destination, bake_size):
             raise ValueError("Linked baking is available on top-level strips.")
         if not strip.left_handle <= first <= last < strip.right_handle:
             raise ValueError("Set Start and End Frame inside the selected strip.")
+        config["custom_groups"] = custom_group_types(strip.modifiers, modifier)
         return dict(config, context="strip", strip=strip.name, effect=modifier.name)
     config["width"], config["height"] = bake_size
     for index, effect in enumerate(scene.compositor_effects):
         if effect.node_group == tree:
+            config["custom_groups"] = custom_group_types(scene.compositor_effects, effect)
             return dict(config, context="effect", effect=index)
     raise ValueError("Open the scene compositor or select the strip that uses this compositor modifier.")
 
@@ -237,6 +246,7 @@ def prepare_analysis(context, node, prefs, destination):
 
 
 class CorridorKeyAnalyze(Operator):
+    bl_options = {"UNDO"}
     bl_idname = "node.corridorkey_pytorch_analyze"
     bl_label = "Analyze with CorridorKey"
     bl_description = "Analyze the connected image and bake the keyed frames"
@@ -398,8 +408,12 @@ class CorridorKeyAnalyze(Operator):
             return {"RUNNING_MODAL"}
         if self.completion is not None:
             prefs = context.preferences.addons[ADDON_ID].preferences
-            model_session.finish(self.process, complete and not self.cancelled and prefs.keep_model_loaded)
-            return self.finish(launch_failed=not complete)
+            keep = complete and not self.cancelled and prefs.keep_model_loaded
+            # Publish first. Stopping an idle worker changes its return code.
+            try:
+                return self.finish(launch_failed=not complete)
+            finally:
+                model_session.finish(self.process, keep)
         return self.finish()
 
     def read_progress(self):
@@ -458,7 +472,8 @@ class CorridorKeyAnalyze(Operator):
                 node.status = "Input changed. Analyze again."
                 self.report({"WARNING"}, f"Inputs changed during analysis. Results kept in {self.destination}")
                 return {"CANCELLED"}
-            cache.publish_sequences(node, self.sequences, self.start_frame, self.frame_count)
+            strip = scene.sequence_editor.strips[self.config["strip"]] if self.config["context"] == "strip" else None
+            cache.publish_sequences(node, self.sequences, self.start_frame, self.frame_count, strip)
             if self.show_time_estimate:
                 cache.timing_history().record(self.timing_key, self.frame_count, self.timing)
             incomplete = False

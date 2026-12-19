@@ -7,7 +7,7 @@
 ## Where changes go
 
 - `extension/` is the PyTorch edition for Apple Silicon MPS and experimental Windows CUDA.
-- During early development, skip migrations for obsolete node layouts unless the user asks for them.
+- Aim to preserve existing nodes, settings, connections, and compatible bakes across updates. When changing node layouts, add and test automatic migrations where practical. Document known breaking changes and any manual steps users need to take.
 
 - Put release-facing usage and installation docs in `README.md` and `Setup.md` for each build. Put documentation images in `images/`.
 - Use the workspace's sibling `../test-footage/` for local clips and blend files, and `../.setup/` for temporary Blender probes and logs. Keep generated frames, analysis caches, model weights, and installed runtimes outside the repository. Saved blend files can reference analysis caches, so check before deleting caches or changing their layout.

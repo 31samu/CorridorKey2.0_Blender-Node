@@ -81,6 +81,7 @@ def bake(config):
         render.pixel_aspect_x = render.pixel_aspect_y = 1
         for other_strip in editor.strips:
             other_strip.mute = other_strip != strip
+        editor.channels[strip.channel].mute = False
         modifier = strip.modifiers[config["effect"]]
         for later in list(strip.modifiers)[list(strip.modifiers).index(modifier) + 1:]:
             strip.modifiers.remove(later)
@@ -184,6 +185,11 @@ def bake(config):
             strip.transform.scale_x = strip.transform.scale_y = 1
             strip.transform.offset_x = strip.transform.offset_y = strip.transform.rotation = 0
             strip.crop.min_x = strip.crop.max_x = strip.crop.min_y = strip.crop.max_y = 0
+            # VSE applies these after the modifier during playback. Isolate
+            # the modifier output even on frames with an animated fade.
+            strip.blend_type = "REPLACE"
+            strip.blend_alpha = 1.0
+            strip.use_flip_x = strip.use_flip_y = False
             render.filepath = str(output_path)
             bpy.ops.render.render(write_still=True, scene=scene.name)
             if hint and (hint_sequence or index == 0):

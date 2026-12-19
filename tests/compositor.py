@@ -31,6 +31,35 @@ def check_effects(addon, root):
     assert config_for(addon, node, root)["effect"] == 0
 
 
+def check_upstream_groups(addon, root):
+    # Use the registered legacy type as a stand-in for a separate add-on.
+    first, source, before = new_node(addon)
+    last, _, after = new_node(addon)
+    upstream = bpy.data.node_groups.new("Upstream", "CompositorNodeTree")
+    nested = bpy.data.node_groups.new("Nested", "CompositorNodeTree")
+    nested.nodes.new(addon.LEGACY_NODE_ID)
+    upstream.nodes.new("CompositorNodeGroup").node_tree = nested
+    upstream.nodes.new("CompositorNodeGroup").node_tree = nested
+
+    def check_stack(add_group):
+        add_group("First").node_group = first
+        add_group("Mask").node_group = upstream
+        add_group("Last").node_group = last
+        assert config_for(addon, before, root)["custom_groups"] == [addon.NODE_ID]
+        expected = sorted([addon.NODE_ID, addon.LEGACY_NODE_ID])
+        assert config_for(addon, after, root)["custom_groups"] == expected
+
+    scene = bpy.context.scene
+    check_stack(scene.compositor_effects.new)
+    path = root / "plate.png"
+    source.image.save(filepath=str(path))
+    editor = scene.sequence_editor_create()
+    strip = editor.strips.new_image("Plate", str(path), 1, 1)
+    editor.active_strip = strip
+    strip.modifiers.new("Color", "COLOR_BALANCE")
+    check_stack(lambda name: strip.modifiers.new(name, "COMPOSITOR"))
+
+
 def check_strip(addon, root):
     tree, source, node = new_node(addon)
     path = root / "plate.png"
@@ -102,7 +131,7 @@ def check_render(addon, root):
     finally:
         bpy.utils.unregister_class(SavedMask)
     config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
-    worker = import_module(addon.__name__ + ".bake_input")
+    worker = import_module(addon.ADDON_ID + ".bake_input")
     try:
         worker.bake(config)
         hint = bpy.data.images.load(str(root / "matte-hint.png"))
@@ -141,3 +170,85 @@ def check_render(addon, root):
         frame = bpy.data.images.load(str(resized_root / "baked-input" / f"{index:06d}.exr"))
         matte = bpy.data.images.load(str(resized_root / "matte-hints" / f"{index:06d}.png"))
         assert frame.size[:] == (40, 28) and matte.size[:] == (40, 28)
+
+
+def check_strip_render(addon, root):
+    tree, source, node = new_node(addon)
+    # A single red corner makes both axes observable.
+    source.image.pixels[:4] = (1, 0, 0, 1)
+    path = root / "corner.png"
+    source.image.save(filepath=str(path))
+    tree.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
+    tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    tree.links.new(tree.nodes.new("NodeGroupInput").outputs[0], node.inputs["Image"])
+    tree.links.new(node.outputs["Image"], tree.nodes.new("NodeGroupOutput").inputs[0])
+    editor = bpy.context.scene.sequence_editor_create()
+    strip = editor.strips.new_image("Corner", str(path), 1, 1)
+    strip.elements.append(path.name)
+    strip.right_handle = 3
+    editor.active_strip = strip
+    strip.modifiers.new("Keying", "COMPOSITOR").node_group = tree
+    editor.channels[1].mute = True
+    strip.use_flip_x = strip.use_flip_y = True
+    strip.keyframe_insert("use_flip_x", frame=1)
+    strip.blend_type = "MULTIPLY"
+    for frame, alpha in [(1, 0.0), (2, 0.5)]:
+        strip.blend_alpha = alpha
+        strip.keyframe_insert("blend_alpha", frame=frame)
+    config = config_for(addon, node, root)
+    config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
+    worker = import_module(addon.ADDON_ID + ".bake_input")
+    config["python"] = "unused"
+    with patch.object(worker.subprocess, "run"):
+        worker.bake(config)
+    for index in range(2):
+        plate = bpy.data.images.load(str(root / "baked-input" / f"{index:06d}.exr"))
+        assert plate.pixels[0] > 0.99 and plate.pixels[-4] < 0.01
+
+    strip.modifiers[0].node_group = tree
+    sequences = addon.torch_backend.output_sequences(root / "result", "PNG")
+    for folder in {seq.folder for seq in sequences}:
+        folder.mkdir(parents=True)
+        for index in range(2):
+            source.image.pixels[:] = [1 - index, 0, index, 1] * 256
+            source.image.save(filepath=str(folder / f"{index:06d}.png"))
+    node.custom_range = True
+    addon.publish_sequences(node, sequences, 1, 2, strip)
+    editor.active_strip = None
+    strip.content_start += 10
+    bpy.context.view_layer.update()
+    assert (node.start_frame, node.bake_end) == (11, 12)
+    assert all(node.node_tree.nodes[seq.node_name].frame_start == 11 for seq in sequences)
+    assert sorted(n.inputs["B"].default_value for n in node.node_tree.nodes
+                  if n.bl_idname == "FunctionNodeCompare" and n.get("corridorkey_range")) == [11, 12]
+    scene = bpy.context.scene
+    for frame, channel in [(11, 0), (12, 2)]:
+        scene.frame_set(frame)
+        scene.render.filepath = str(root / f"moved-{frame}.exr")
+        bpy.ops.render.render(write_still=True)
+        pixel = bpy.data.images.load(scene.render.filepath).pixels[:4]
+        assert pixel[channel] > 0.9 and pixel[2 - channel] < 0.1, pixel
+    strip.left_handle = 12
+    bpy.context.view_layer.update()
+    assert node.node_tree.nodes[addon.KEYED_FRAMES].frame_start == 11
+
+    assert not addon.cache.shared_strip_group(scene, tree)
+    other = editor.strips.new_image("Other", str(path), 2, 20)
+    other.modifiers.new("Shared", "COMPOSITOR").node_group = tree
+    editor.active_strip = other
+    assert addon.cache.shared_strip_group(scene, tree)
+    bpy.context.view_layer.update()
+    assert node.node_tree.nodes[addon.KEYED_FRAMES].frame_start == 11
+
+    # An automatic bake follows its own strip even when another strip is active.
+    independent = tree.copy()
+    other.modifiers[0].node_group = independent
+    other_node = independent.nodes[node.name]
+    addon.cache.detach_sequences(other_node.node_tree)
+    other_node.custom_range = False
+    addon.publish_sequences(other_node, sequences, 20, 2, other)
+    editor.active_strip = strip
+    other.content_start += 5
+    bpy.context.view_layer.update()
+    assert all(other_node.node_tree.nodes[seq.node_name].frame_start == 25 for seq in sequences)
+    assert node.node_tree.nodes[addon.KEYED_FRAMES].frame_start == 11

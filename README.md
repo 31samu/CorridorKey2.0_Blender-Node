@@ -1,52 +1,55 @@
-# CorridorKey2.0 Blender Add-On
-![my corridorkey logo](images/corridorkey.png)
-  
-This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](https://github.com/nikopueringer/CorridorKey2.0). It is not affiliated. The extension uses an optimised fork [🔗](https://github.com/31samu/CorridorKey2.0). It gives you a node for the (Sequencer-) Compositor that bakes the analysis.
+# ![my CorridorKey logo](images/corridorkey.png) CorridorKey 2.0 for Blender
 
-The universal PyTorch edition provides one install ZIP for Apple Silicon MPS and Windows x64 with NVIDIA CUDA. Both use the same pinned backend fork. Windows still needs testing.\
- **[↓ Download PyTorch Universal](corridorkey_pytorch_compositor-0.8.8.zip?raw=true)**
+Key green- & blue-screen footage in Blender (5.3 or later).
+This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](https://github.com/nikopueringer/CorridorKey2.0). It is not affiliated. The extension uses an optimised fork [🔗](https://github.com/31samu/CorridorKey2.0).
 
- Check out the official plugin from CorridorCrew: [Corridorkey.com](https://corridorkey.com/)
+Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
- ![preview of the blender compositor node](images/node.webp)
+**[↓ Download 0.9.0 public beta](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.0.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
 
-The MLX port has been removed because it is no longer maintained. The last build is archived at [`e74c667`](https://github.com/31samu/CorridorKey2.0_Blender-Node/tree/e74c667/mlx). It used Peter Teravskis' MLX port [🔗](https://github.com/peterteravskis/corridorkey-v2-mlx)
-The optimised MPS fork is built on top of Joseph Slinker's work [🔗](https://github.com/jslinker/CorridorKey2.0).
+## Public beta · Testers wanted 🙏
+I’m looking for reports from more Apple Silicon Macs and Windows PCs with NVIDIA GPUs.
 
-### Performance
+| Platform | Testing status |
+| --- | --- |
+| Apple Silicon · MPS | Tested on M1 iMac and M1 Pro. Reports from other chips and memory sizes are welcome. |
+| Windows x64 · NVIDIA CUDA | Experimental. Looking for testers with an RTX 30-series or newer GPU. See the driver and storage requirements [🔗](Setup.md#installation). |
 
-M1 Pro, 16 GB · 16 frames at 720p · Single Frame · [all Blender 5.3 benchmarks](performance.md#standard-blender-benchmark)
+Linux and AMD GPUs aren’t supported in 0.9.0. If you can help test a future build, [let me know which OS and GPU you have](https://github.com/31samu/CorridorKey2.0_Blender-Node/issues/new).
 
-| Edition | Analyze | Per frame | Peak backend memory |
-| --- | ---: | ---: | ---: |
-| MLX 0.4.3 | 29.81 s | 1.86 s | 3.94 GiB |
-| PyTorch MPS 0.5.1 · Stock | 98.42 s | 6.15 s | 7.41 GiB |
-| PyTorch MPS 0.8.2 · FP16, Larger Batches, Fast Stage 2, Native MPSGraph | 27.72 s | 1.73 s | 3.49 GiB |
+**To get started**, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP. Enable **Allow Online Access**, then open **Preferences → Add-ons → CorridorKey PyTorch Node** and click **Set Up CorridorKey**.
 
-Times are medians of three timed bakes after one warm-up.
+**To share results**, [open a GitHub issue](https://github.com/31samu/CorridorKey2.0_Blender-Node/issues/new) and include the following details.
+- **Benchmark** — Run the [16-frame test](benchmark/README.md) and paste the contents of `results.json` in a code block.
+- **Bug report** — Include your OS, GPU, RAM, Blender and extension versions, the steps to reproduce the issue, and what you expected to see. For a bad matte, include the source resolution, frame range and whether you used the scene compositor or Sequencer. Check [setup and analysis logs](Setup.md#cache-and-diagnostics) for errors and remove personal paths before sharing.
+
+![CorridorKey compositor node](images/node.webp)
+
+## Performance
+
+16 frames at 720p · Single Frame · 16 GB unified memory · [Blender 5.3 benchmarks](performance.md#standard-blender-benchmark)
+
+| Mac | Edition | Analyze | Per frame | Peak backend memory |
+| --- | --- | ---: | ---: | ---: |
+| M1 iMac | PyTorch MPS 0.8.13 · PyTorch attention | 45.67 s | 2.85 s | 3.42 GiB |
+| M1 Pro | PyTorch MPS 0.8.13 · PyTorch attention | 27.61 s | 1.73 s | 3.48 GiB |
+| M1 Pro | PyTorch MPS 0.8.13 · Native MPSGraph | 23.90 s | 1.49 s | 3.48 GiB |
+
+Times are medians of three timed bakes after one warm-up. All 0.8.13 runs used optimized FP16 and Larger Batches. [Compare the two Macs with the same attention settings](performance.md#m1-imac-comparison).
+
+[Run the benchmark on another device](benchmark/README.md). Save the [original Pexels video](https://videos.pexels.com/video-files/29985922/12867017_3840_2160_25fps.mp4) in the benchmark folder. The runner prepares the 720p clip locally and verifies all 50 frames before timing.
 
 ### notes
 
-To use it, install the extension, then under the add-on preferences download the backend.  
-  
-I want to support more platforms (although I can’t test that so contributions are welcome) but feel free to take anything and do what you want with it. I only wanted to use this amazing keyer in blender, I’m also happy if someone else does a better job (although I think I've done a pretty good job).
-  
-This repository only hosts the blender add-on framework and workings, the actual keyer is hosted elsewhere (https://github.com/31samu/CorridorKey2.0) and has to be downloaded separately (the extension can do it for you).  
+In the future, I want to support more platforms (please test) but feel free to take anything and do what you want with it. I only wanted a good integration of this amazing keyer in blender, I'm also happy if someone manages a better job (good luck ;)).
+This repository only contains the blender add-on, the backend is downloaded from this Corridorkey fork: https://github.com/31samu/CorridorKey2.0
 
-Roadmap:
-- [x] make the node feature complete
-- [x] improve mps performance -> damn, thanks Neon!
-- [x] make the baking/caching reliable/stable
-- [ ] test on devices that aren't mine
-- [x] maintain mlx for now until mps performance is close enough -> is good enough now
-- [ ] a separate node/extension for an Apple Vision Node for hints -> SAM might be better
-
-Some notes from the designer:
+The former MLX edition used [Peter Teravskis’ MLX port](https://github.com/peterteravskis/corridorkey-v2-mlx). It’s no longer maintained. The [last MLX build](https://github.com/31samu/CorridorKey2.0_Blender-Node/tree/e74c667/mlx) is archived.
 
 I really want the image input to be inline with the image output but that's not possible for python extension, only for blender internal ones.\
 A big annoyance is that extension nodes such as this one don't show up in the list when dragging from a socket and releasing.
 
 I'd love to release this on the blender extensions platform but due to licensing conflicts and external code downloading/running, this probably won't happen.\
-I will consider this project pre-1.0.0 as long as it is largely untested. Pre-1.0 releases do not keep automatic migrations for older nodes, bakes, or outdated backend checkouts. After installing a newer ZIP, click **Update MPS/CUDA Backend** in the add-on preferences and re-add nodes or re-bake if an older file stops working.
+I plan to keep this project pre-1.0 until it has seen more testing. I’ll try to keep existing nodes working across updates, but some changes may require you to adjust a node or re-bake. See the [upgrade notes](Setup.md#pre-10-compatibility) before updating.
 
 This extension was made using AI, if you want to stay away from anything related to it, I totally understand.

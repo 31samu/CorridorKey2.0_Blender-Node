@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run in a disposable, background Blender process. See tests/README.md."""
 
-import importlib
 from pathlib import Path
 import sys
 import warnings
@@ -17,23 +16,23 @@ tests = Path(__file__).resolve().parent
 sys.path[:0] = [str(tests), str(tests.parent)]
 
 from cache import check_cache
-from compositor import check_effects, check_strip, check_render
-from nodes import check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel
+from compositor import check_effects, check_upstream_groups, check_strip, check_render, check_strip_render
+from nodes import check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job
 from pytorch_runtime import (
     check_macos_native_attention, check_model_session, check_runtime_lock, check_targets,
-    check_windows_install, check_windows_update,
+    check_setup_progress, check_windows_install, check_windows_update,
 )
 
-checks = [check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_effects, check_strip, check_cache]
+checks = [check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job, check_effects, check_upstream_groups, check_strip, check_cache]
 if "--" in sys.argv and "--render" in sys.argv[sys.argv.index("--") + 1:]:
-    checks.append(check_render)
+    checks.extend([check_render, check_strip_render])
 
 # Fail on new uses of deprecated Blender APIs in extension code.
 warnings.filterwarnings("error", category=DeprecationWarning, module=r"extension(\.|$)")
-addon = importlib.import_module("extension")
+import addon_api as addon
 extra = [
     check_model_session, check_runtime_lock, check_targets,
-    check_windows_install, check_windows_update, check_macos_native_attention,
+    check_setup_progress, check_windows_install, check_windows_update, check_macos_native_attention,
 ]
 for check in checks + extra:
     bpy.ops.wm.read_factory_settings(use_empty=True)

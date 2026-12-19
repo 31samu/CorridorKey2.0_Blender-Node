@@ -177,6 +177,36 @@ def check_targets(addon, root):
         assert not config["mps_optimized"] and "--mps_fp16" not in command
 
 
+def check_setup_progress(addon, root):
+    ui = addon.setup_ui
+    op = SimpleNamespace(log=root / "setup.log", offset=0, steps=4, redraw=Mock(),
+                         timing=ui.analysis.Timing())
+    read = ui.CorridorKeySetup.read_progress
+    op.log.write_bytes(b"SETUP 2 Installing PyTorch\r\nProgress 20 of 100\nProgress 30")
+    read(op)
+    assert op.transfer == ("Package", 20, 100)
+    with op.log.open("ab") as log:
+        log.write(b" of 100\n")
+    read(op)
+    assert op.transfer == ("Package", 30, 100)
+    with op.log.open("ab") as log:
+        log.write(b"SETUP 3 Downloading models\n")
+    weights = root / "models/weights"
+    partial = weights / ".cache/huggingface/download/hash.etag.incomplete"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"123")
+    read(op)
+    assert op.transfer[:2] == ("Models", 3)
+    partial.rename(weights / "corridorkey_v2.safetensors")
+    (weights / "foundation_stats.safetensors").write_bytes(b"12")
+    read(op)
+    assert op.transfer[:2] == ("Models", 5)
+    with op.log.open("ab") as log:
+        log.write(b"SETUP 4 Verifying\n")
+    read(op)
+    assert op.transfer is None and op.timing.remaining is None
+
+
 def check_windows_install(addon, root):
     runtime = addon.setup_runtime
     target = addon.runtime_target.CUDA
@@ -359,7 +389,7 @@ def check_model_session(addon, root):
 
     # Worker moves packed weights back to CPU and clears MPS index caches after each job.
     from importlib import import_module
-    worker = import_module(addon.__name__ + ".model_worker")
+    worker = import_module(addon.ADDON_ID + ".model_worker")
     fake_model = object()
     fake_device = SimpleNamespace(type="mps")
     move_packed = Mock()

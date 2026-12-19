@@ -54,3 +54,8 @@ def check_cache(addon, root):
         assert addon.CorridorKeyClearBake.execute(operator, context) == {"FINISHED"}
         deletion_check.assert_not_called()
     assert not addon.has_bake(node)
+
+    node.node_tree.nodes[addon.KEYED_FRAMES].name = "Renamed"
+    layout = Mock()
+    addon.CorridorKeyNode.draw_buttons(node, context, layout)
+    layout.label.assert_called_once_with(text="Missing internal nodes. Restore a backup.", icon="ERROR")

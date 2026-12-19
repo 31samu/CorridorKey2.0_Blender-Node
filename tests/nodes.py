@@ -22,12 +22,23 @@ def check_defaults(addon, root):
     entry.module = addon.ADDON_ID
     try:
         prefs = entry.preferences
+        assert prefs.discard_inputs and not prefs.delete_cache_on_clear and not prefs.delete_cache_on_node_delete
+        storage = root / "extension-storage"
+        with (patch.object(addon.setup_ui, "runtime_root", return_value=storage / "runtime"),
+              patch.object(addon.preferences, "bpy") as api):
+            api.ops.wm.path_open.return_value = {"FINISHED"}
+            assert bpy.ops.preferences.corridorkey_open_storage() == {"FINISHED"}
+            api.ops.wm.path_open.assert_called_once_with(filepath=str(storage))
+            assert storage.is_dir()
         assert not prefs.show_node_defaults and not prefs.default_custom_range
         assert not prefs.default_expand_outputs and not prefs.default_expand_hint
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 13, 27
         tree, source, original = new_node(addon)
-        assert original.temporal == "AUTO"
+        assert original.node_tree["corridorkey_layout"] == 1
+        assert original.temporal == "1"
+        assert original.larger_batches == addon.runtime_target.is_mps()
+        prefs.default_larger_batches = False
         prefs.default_temporal = "CUSTOM"
         prefs.default_window_size = 7
         prefs.default_custom_range = True
@@ -35,8 +46,10 @@ def check_defaults(addon, root):
         prefs.default_despill_strength = 0.25
         prefs.default_hint_confidence = 0.75
         node = tree.nodes.new(addon.NODE_ID)
+        assert not node.larger_batches
         assert node.temporal == "CUSTOM" and node.window_size == 7
-        assert original.temporal == "AUTO"
+        assert original.temporal == "1"
+        assert original.larger_batches == addon.runtime_target.is_mps()
         assert node.custom_range and (node.start_frame, node.bake_end) == (13, 27)
         assert node.inputs[addon.DESPILL_STRENGTH].default_value == 0.25
         assert node.inputs[addon.HINT_CONFIDENCE].default_value == 0.75
@@ -81,10 +94,26 @@ def check_ranges(addon, root):
 
 def check_copy(addon, root):
     tree, source, node = new_node(addon)
-    duplicate = tree.copy().nodes[node.name]
+    # Reopening normalizes the internal graph to its one real user.
+    tree.use_fake_user = True
+    path = str(root / "copy.blend")
+    name = node.name
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    tree = bpy.data.node_groups["Keying"]
+    node = tree.nodes[name]
+    source = node.inputs["Image"].links[0].from_node
+    duplicate = tree.copy().nodes[name]
+    duplicate.id_data.use_fake_user = True
+    assert node.node_tree.users > 0
     assert duplicate.node_tree != node.node_tree
     duplicate.node_tree.nodes[addon.KEYED_FRAMES].image = source.image
     assert addon.has_bake(duplicate) and not addon.has_bake(node)
+    copy_name = duplicate.id_data.name
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    assert bpy.data.node_groups["Keying"].nodes[name].node_tree
+    assert addon.has_bake(bpy.data.node_groups[copy_name].nodes[name])
 
 
 def check_inputs(addon, root):
@@ -168,9 +197,11 @@ def check_estimate(addon, root):
             history.record((i,), 5, timing)
         history.record(key, 5, timing)
         history.record((49,), 5, timing)
-        timing.remaining = 3
-        assert timing.label(False) == "Elapsed 25s"
-        assert timing.label(True).endswith("~3s left")
+        assert timing.label() == "Elapsed 25s"
+        timing.observe(2, 3, 5)
+        assert timing.label() == "Elapsed 25s · Stage ~13s left"
+        timing.observe(3, 0, 5)
+        assert timing.label() == "Elapsed 25s"
     history = analysis.TimingHistory(path)
     assert len(history.samples) == 50 and (0,) not in history.samples
     assert history.estimate(key, 5) == "25s"
@@ -194,3 +225,39 @@ def check_estimate(addon, root):
     tree.links.new(scale.outputs["Image"], node.inputs["Image"])
     _, scaled_key = addon.analysis_cost(node, scene, prefs, 5, {})
     assert scaled_key[:2] == (1920, 1080)
+
+
+def check_release_after_job(addon, root):
+    _, _, node = new_node(addon)
+    scene = bpy.context.scene
+    result = root / "result"
+    result.mkdir()
+    frame = result / "frame.exr"
+    frame.touch()
+    marker = root / "scratch" / "complete"
+    marker.parent.mkdir()
+    marker.touch()
+    process = Mock(returncode=None)
+    process.poll.return_value = None
+    job = SimpleNamespace(
+        process=process, completion=marker, cancelled=False, baking=False,
+        window_manager=Mock(), timer=None, runtime_lock=None, area=None,
+        node_key=addon.node_key(node), scene_uid=scene.session_uid, log=root / "analysis.log",
+        config={"context": "effect"}, destination=root, discard_inputs=False,
+        sequences=(), start_frame=1, frame_count=1, show_time_estimate=False, report=Mock(),
+    )
+    job.inputs_at_start = addon.analysis_inputs(node, scene, job.config)
+    job.finish = addon.CorridorKeyAnalyze.finish.__get__(job)
+    prefs = SimpleNamespace(keep_model_loaded=False)
+    context = SimpleNamespace(preferences=SimpleNamespace(addons={addon.ADDON_ID: SimpleNamespace(preferences=prefs)}))
+
+    def release(worker, keep):
+        assert not keep
+        worker.returncode = -9
+
+    with (patch.object(addon.model_session, "finish", side_effect=release) as finish,
+          patch.object(addon.cache, "publish_sequences") as publish):
+        assert addon.CorridorKeyAnalyze.modal(job, context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
+        publish.assert_called_once()
+        finish.assert_called_once()
+    assert frame.is_file() and not marker.exists()

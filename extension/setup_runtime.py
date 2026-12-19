@@ -22,9 +22,9 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "eeeb131751fe4849a7b65012ae9d62cf943f41f6"
+BACKEND_REVISION = "463ef95e8a3f22e5d4870eb4e7a4e75cd577970b"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "6753eaf8bec6a69bc40dd4856ea2f81a46f85dad6652e2b716206fd5cf62ef82"
+BACKEND_HASH = "504a458e64ba8594d20a86f05580ddfdaad776c8ea0dae439e79377e182360f7"
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (
@@ -87,7 +87,7 @@ def install_packages(root, checkout, target, python, *extras):
         f"https://codeload.github.com/EasternJournalist/utils3d/tar.gz/{UTILS3D_REVISION}",
     ), encoding="utf-8")
     pip = (python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check")
-    options = ("install", "--cache-dir", root / "pip-cache", "--timeout", "45", "--retries", "4")
+    options = ("install", "--progress-bar", "raw", "--cache-dir", root / "pip-cache", "--timeout", "45", "--retries", "4")
     suffix = f"+{target.wheel_build}" if target.wheel_build else ""
     wheels = (f"torch==2.9.1{suffix}", f"torchvision==0.24.1{suffix}")
     if target.wheel_build:

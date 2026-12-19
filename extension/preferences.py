@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Add-on preferences and runtime management actions."""
 
+import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences, Operator
 
@@ -56,7 +57,7 @@ class CorridorKeyPreferences(AddonPreferences):
     )
     show_time_estimate: BoolProperty(
         name="Show Time Estimate", default=False,
-        description="Estimate analysis time from successful runs saved locally and show stage time remaining",
+        description="Estimate analysis time before starting from successful runs saved locally",
     )
     show_storage_estimate: BoolProperty(
         name="Show Storage Estimate", default=False,
@@ -70,7 +71,7 @@ class CorridorKeyPreferences(AddonPreferences):
             "Keep original videos, images and keyed results. Saved about 54% of frame storage with compressed EXR in a 720p test. "
             "Savings vary with footage and settings"
         ),
-        default=False,
+        default=True,
     )
     delete_cache_on_clear: BoolProperty(
         name="Delete Cache Files on Clear Bake",
@@ -119,13 +120,13 @@ class CorridorKeyPreferences(AddonPreferences):
         default="half",
     )
     default_temporal: EnumProperty(
-        name="Time Awareness", items=TIME_AWARENESS_ITEMS, default="AUTO",
+        name="Time Awareness", items=TIME_AWARENESS_ITEMS, default="1",
     )
     default_window_size: IntProperty(**WINDOW_SIZE)
     default_larger_batches: BoolProperty(
         name="Larger Batches",
         description="Use larger internal batches for manual frame windows on new nodes",
-        default=False,
+        default=runtime_target.is_mps(),
     )
     default_screen: EnumProperty(
         name=DESPILL_SCREEN, items=[(name, name, f"Remove {name.lower()} spill") for name in SCREEN_DIRECTIONS],
@@ -187,6 +188,7 @@ class CorridorKeyPreferences(AddonPreferences):
         toggle.prop(self, "keep_model_loaded")
         if model_session.loaded():
             row.operator(CorridorKeyUnloadModel.bl_idname)
+        layout.operator(CorridorKeyOpenStorage.bl_idname, icon="FILE_FOLDER")
         layout.prop(self, "discard_inputs")
         layout.prop(self, "delete_cache_on_clear")
         layout.prop(self, "delete_cache_on_node_delete")
@@ -235,4 +237,18 @@ class CorridorKeyResetSettings(Operator):
 
 
 
-CLASSES = (CorridorKeyPreferences, CorridorKeyResetSettings, CorridorKeyUnloadModel)
+class CorridorKeyOpenStorage(Operator):
+    bl_idname = "preferences.corridorkey_open_storage"
+    bl_label = "Open Extension Storage"
+
+    def execute(self, context):
+        try:
+            folder = setup_ui.runtime_root().parent
+            folder.mkdir(parents=True, exist_ok=True)
+            return bpy.ops.wm.path_open(filepath=str(folder))
+        except (OSError, RuntimeError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+
+
+CLASSES = (CorridorKeyOpenStorage, CorridorKeyPreferences, CorridorKeyResetSettings, CorridorKeyUnloadModel)

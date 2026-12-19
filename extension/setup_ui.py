@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -10,14 +11,33 @@ import uuid
 
 import bpy
 
-from . import model_session, process_control, runtime_target, setup_macos, setup_runtime as installer
+from . import analysis, model_session, process_control, runtime_target, setup_macos, setup_runtime as installer
 from .runtime_target import BACKEND_NAME, UNSUPPORTED
 
 ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/nikopueringer/CorridorKey2.0/blob/main/LICENSE"
+# Combined size of the five pinned files in installer.MODEL_FILES.
+MODEL_BYTES = 5_075_900_628
 active_setup = None
 failed_log = None
 _paths_cache = None
+
+
+def model_bytes(root):
+    # Hugging Face writes partial files under each local directory's hidden cache.
+    models = root / "models"
+    paths = [models / name for name in installer.MODEL_FILES]
+    files = set(paths)
+    for folder in {path.parent for path in paths}:
+        files.update((folder / ".cache/huggingface/download").glob("*.incomplete"))
+        files.update(folder.glob("*.part"))
+    total = 0
+    for path in files:
+        try:
+            total += path.stat().st_size
+        except FileNotFoundError:
+            pass  # A download can finish between listing and stat.
+    return total
 
 
 def runtime_root(create=False):
@@ -132,7 +152,8 @@ class CorridorKeySetup(bpy.types.Operator):
 
     def draw(self, context):
         self.layout.label(text="Downloads Python, PyTorch, FFmpeg, and the model files.")
-        self.layout.label(text="The download is several GB and is shared across resolutions.")
+        size = 9 if BACKEND_NAME == "CUDA" else 6
+        self.layout.label(text=f"About {size} GB to download once for all resolutions.")
         if BACKEND_NAME == "CUDA":
             self.layout.label(text="Allow 20 GB free. Requires an RTX 30-series or newer GPU.")
         self.layout.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
@@ -170,6 +191,10 @@ class CorridorKeySetup(bpy.types.Operator):
         self.had_native = bool(previous and setup_macos.native_attention_installed(previous[1]))
         self.steps = 2 if self.build_native else 4
         self.message = f"1/{self.steps} · Starting setup…"
+        self.timing = analysis.Timing()
+        self.offset = 0
+        self.transfer = None
+        self.downloading = None
         self.cancelled = False
         self.window_manager = context.window_manager
         self.area = context.area
@@ -212,12 +237,30 @@ class CorridorKeySetup(bpy.types.Operator):
     def read_progress(self):
         try:
             with self.log.open("rb") as log:
-                log.seek(max(0, log.seek(0, os.SEEK_END) - 32768))
-                for line in reversed(log.read().splitlines()):
-                    if line.startswith(b"SETUP "):
-                        step, _, label = line[6:].decode(errors="replace").partition(" ")
-                        self.message = f"{step}/{self.steps} · {label}"
+                log.seek(self.offset)
+                for line in log:
+                    if not line.endswith(b"\n"):
                         break
+                    self.offset += len(line)
+                    if line.startswith(b"SETUP "):
+                        step, _, label = line[6:].decode(errors="replace").strip().partition(" ")
+                        self.message = f"{step}/{self.steps} · {label}"
+                        self.downloading = step if label.startswith("Downloading") else None
+                        self.transfer = None
+                    elif match := re.fullmatch(rb"Progress (\d+) of (\d+)", line.strip()):
+                        current, total = map(int, match.groups())
+                        self.transfer = ("Package", current, total) if current < total else None
+            if self.downloading == "1":
+                root = self.log.parent
+                partials = [*root.glob("*.part"), *root.glob("dl-*/download.part")]
+                self.transfer = ("Download", partials[0].stat().st_size, 0) if partials else None
+            elif self.downloading == "3":
+                self.transfer = ("Models", model_bytes(self.log.parent), MODEL_BYTES)
+            if self.transfer:
+                name, current, total = self.transfer
+                self.timing.observe((name, total), current, total)
+            else:
+                self.timing.observe(None, 0, 0)
         except OSError:
             pass
         self.redraw()
@@ -262,6 +305,16 @@ def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
         layout.operator("wm.path_open", text="Open Failed Setup Log", icon="TEXT").filepath = str(failed_log)
     if active_setup is not None:
         layout.label(text=active_setup.message)
+        if active_setup.transfer:
+            name, current, total = active_setup.transfer
+            approx = "~" if name == "Models" else ""
+            size = analysis.size_label(current) if current else "0 MB"
+            if total:
+                layout.progress(factor=min(1.0, current / total), type="BAR",
+                                text=f"{name} · {size} / {approx}{analysis.size_label(total)}")
+            else:
+                layout.label(text=f"{size} downloaded")
+        layout.label(text=active_setup.timing.label())
         layout.operator(CorridorKeySetupCancel.bl_idname)
     elif paths is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")

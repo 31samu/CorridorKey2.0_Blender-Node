@@ -10,7 +10,7 @@ import shutil
 import bpy
 
 from . import analysis, setup_ui, torch_backend
-from .node_tree import add_range_playback, update_image_output
+from .node_tree import NODE_IDS, add_range_playback, update_image_output
 from .sequences import KEYED_FRAMES, SEQUENCE_NODES
 
 
@@ -31,7 +31,7 @@ def cache_root(prefs):
     return setup_ui.runtime_root().parent / "analysis-cache"
 
 
-def publish_sequences(node, sequences, start_frame, frame_count):
+def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
     located = [(sequence, *sequence.locate(frame_count)) for sequence in sequences]
     images = {}
     try:
@@ -59,10 +59,58 @@ def publish_sequences(node, sequences, start_frame, frame_count):
         source.use_auto_refresh = True
         if previous and previous.users == 0:
             bpy.data.images.remove(previous)
+    if strip:
+        tree["bake_strip"] = strip.name
+        tree["bake_offset"] = start_frame - round(strip.content_start)
     update_image_output(tree)
     if node.custom_range:
         add_range_playback(tree, start_frame, start_frame + frame_count - 1)
 
+
+
+def strip_groups(scene):
+    if scene.sequence_editor:
+        for strip in scene.sequence_editor.strips:
+            for modifier in strip.modifiers:
+                if modifier.type == "COMPOSITOR" and modifier.node_group:
+                    yield strip, modifier.node_group
+
+
+def shared_strip_group(scene, group):
+    return len({strip.name for strip, tree in strip_groups(scene) if tree == group}) > 1
+
+
+@bpy.app.handlers.persistent
+def sync_strip_bakes(scene, _depsgraph):
+    # Image sequences and custom-range switches both evaluate in scene time.
+    for strip, group in strip_groups(scene):
+        for node in group.nodes:
+            if node.bl_idname not in NODE_IDS:
+                continue
+            tree = node.node_tree
+            if not tree or not tree.is_editable or "bake_offset" not in tree:
+                continue
+            if tree.get("bake_strip") != strip.name:
+                if shared_strip_group(scene, group):
+                    continue
+                tree["bake_strip"] = strip.name
+            first = round(strip.content_start) + tree["bake_offset"]
+            keyed = tree.nodes.get(KEYED_FRAMES)
+            if not keyed or keyed.frame_start == first:
+                continue
+            if not node.custom_range:
+                for name in SEQUENCE_NODES:
+                    if source := tree.nodes.get(name):
+                        source.frame_start = first
+                continue
+            # The Start Frame update also moves both playback sequences.
+            node.start_frame = first
+            node.bake_end = first + keyed.frame_duration - 1
+            for compare in tree.nodes:
+                if compare.bl_idname == "FunctionNodeCompare" and compare.get("corridorkey_range"):
+                    compare.inputs["B"].default_value = (
+                        first if compare.operation == "GREATER_EQUAL" else node.bake_end
+                    )
 
 
 def has_bake(node):
@@ -120,6 +168,9 @@ def bake_cache_directory(tree):
 
 
 def detach_sequences(tree):
+    for key in ("bake_strip", "bake_offset"):
+        if key in tree:
+            del tree[key]
     for name in SEQUENCE_NODES:
         source = tree.nodes[name]
         image = source.image

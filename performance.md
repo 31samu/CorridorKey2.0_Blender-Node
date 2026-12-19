@@ -4,6 +4,51 @@
 
 [0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
 
+## Public beta 0.9.0
+
+The packaged [benchmark](benchmark/README.md) verified the reference frames prepared from the Pexels original. On an M1 Pro with 16 GB, macOS 27.2.1 and Blender 5.3.0, median Analyze time was **26.37 s** (1.65 s per frame), including input baking through result loading. Median backend time was 24.42 s and median peak backend footprint was 3.50 GiB.
+
+The test used backend `463ef95`, PyTorch 2.9.1, native MPSGraph, optimized FP16, Larger Batches and Single Frame. The scene compositor analyzed frames 17–32 at 25 fps, 1280 × 720 padded to 1280 × 768. Each of the three timed bakes and the excluded warm-up used a fresh worker.
+
+## Portable benchmark in 0.8.14
+
+The [portable runner](benchmark/README.md) measured **24.13 s** median Analyze time (1.51 s per frame), 22.57 s median backend time and 3.49 GiB median peak backend footprint. Analyze includes input baking through loading results. One warm-up preceded three timed runs with fresh workers.
+
+The M1 Pro with 16 GB ran macOS 27.2.1, Blender 5.3.0, extension 0.8.14 and backend `463ef95` in an isolated runtime using the existing PyTorch 2.9.1 environment. The scene compositor used frames 17–32 of `pink-outfit-720p.mp4` at 25 fps (1280 × 720 padded to 1280 × 768), Single Frame, optimized FP16, Larger Batches and native MPSGraph attention.
+
+## Standard 720p test in 0.8.13
+
+Apple M1 Pro, 16 GB, macOS 27.2.1, Blender 5.3.0, managed backend `eeeb131`, PyTorch 2.9.1. The scene compositor analyzed frames 17–32 of `pink-outfit-720p.mp4` at 25 fps (1280 × 720, padded to 1280 × 768). Both modes used Single Frame, Larger Batches, optimized FP16, no hints, 0.5 live despill and ZIP half-float EXRs. Each bake started a fresh worker. Analyze includes input baking through result loading. Each median excludes one warm-up.
+
+| Attention | Three timed bakes (s) | Median Analyze | Per frame | Median backend | Median peak backend memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PyTorch | 27.392, 27.870, 28.128 | 27.87 s | 1.74 s | 26.26 s | 3.49 GiB |
+| Native MPSGraph | 23.665, 23.902, 24.343 | 23.90 s | 1.49 s | 22.35 s | 3.48 GiB |
+
+### M1 iMac comparison
+
+The same 0.8.13 benchmark ran with PyTorch attention on both 16 GB Macs. The M1 iMac used macOS 26.7.2 and Blender 5.3.1. The M1 Pro used macOS 27.2.1 and Blender 5.3.0. Both used backend `eeeb131` and identical model files. The M1 Pro row below is a separate run with the same revised benchmark script as the iMac.
+
+| Mac | Three timed bakes (s) | Median Analyze | Per frame | Median backend | Median peak backend memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M1 iMac | 45.672, 45.378, 46.571 | 45.67 s | 2.85 s | 44.33 s | 3.42 GiB |
+| M1 Pro | 27.838, 27.608, 27.148 | 27.61 s | 1.73 s | 26.00 s | 3.48 GiB |
+
+## Larger Batches at 1080p in 0.8.11
+
+Larger Batches raised peak backend memory by 0.15–0.17 GiB in both pairs. The faster setting changed with run order. These short runs include startup and do not establish a sustained throughput advantage.
+
+| Run order | Larger Batches | Blender Analyze | Backend wall time | Peak backend footprint |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Off | 22.25 s | 20.64 s | 3.94 GiB |
+| 2 | On | 21.25 s | 19.06 s | 4.11 GiB |
+| 3 | On | 20.45 s | 18.51 s | 4.10 GiB |
+| 4 | Off | 20.05 s | 18.16 s | 3.95 GiB |
+
+Blender 5.3.0 ran the 0.8.11 ZIP with backend `eeeb131`, PyTorch 2.9.1 and macOS 27.2.1 on an Apple M1 Pro with 16 GB. We upscaled `pink-outfit-720p.mp4` with Lanczos to 1920 × 1080 before baking frames 17–20 at 25 fps (four frames, padded to 1920 × 1152). This tests the larger working canvas with the original 720p source detail. Each scene compositor run used a fresh worker, Single Frame (window and stride 1), optimized FP16, native MPSGraph attention, fast reconstruction, no hint and ZIP half-float EXRs. Analyze includes input baking through result loading. Backend measurements use macOS `time -l`.
+
+Both pairs gave the same mean absolute alpha difference of 0.000043 and maximum of 0.0347 on a 0–1 scale across 8,294,400 pixels.
+
 ## MPS startup in 0.7.12
 
 The [0.7.12 backend](https://github.com/31samu/CorridorKey2.0/commit/5ea6b5377527171eef36712b06154eeae2da509c) streams weights into buffers at the target precision and skips random initialization. In low-memory mode, Stage 1 and Stage 2 load in the background. The first row measures when motion processing can begin. The second also waits for both stages to finish loading.

@@ -8,23 +8,22 @@ from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy.types import CompositorNodeCustomGroup
 
 from . import (
-    analysis, cache, jobs, model_session, node_tree, preferences,
-    process_control, runtime_target, setup_ui, torch_backend,
+    analysis, cache, jobs, model_session, preferences,
+    runtime_target, setup_ui,
 )
-from .cache import cache_missing, has_bake, publish_sequences
+from .cache import cache_missing, has_bake
 from .jobs import (
-    JOBS, PENDING_DELETIONS, CorridorKeyAnalyze, CorridorKeyClearBake, analysis_cost,
-    analysis_inputs, bake_config, cleanup_deleted_nodes, inference_options, prepare_analysis,
+    JOBS, PENDING_DELETIONS, analysis_cost, inference_options,
+    cleanup_deleted_nodes,
 )
 from .node_tree import (
-    ALL_FRAMES, ALPHA_HINT, ANALYSIS_BUSY_MESSAGE, ANALYSIS_SETTINGS, DESPILL_SCREEN,
-    DESPILL_STRENGTH, FIRST_FRAME, GARBAGE_MASK, HINT_CONFIDENCE, HINT_FRAMES, LEGACY_NODE_ID,
+    ALL_FRAMES, ANALYSIS_BUSY_MESSAGE, ANALYSIS_SETTINGS, DESPILL_SCREEN,
+    DESPILL_STRENGTH, FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, LEGACY_NODE_ID,
     NODE_ID, NODE_IDS, NODE_LABEL, RUNNING_STATUS, TIME_AWARENESS_ITEMS, WINDOW_SIZE,
-    add_live_despill, add_mask_preview, add_processing_sockets, analysis_range, find_node,
+    add_live_despill, add_mask_preview, add_processing_sockets, analysis_range,
     image_is_linked, node_key, organize_sockets, source_range, sync_analysis_controls,
     update_image_output,
 )
-from .preferences import CorridorKeyPreferences
 from .sequences import KEYED_FRAMES, SEQUENCE_NODES
 
 ADDON_ID = __package__
@@ -47,7 +46,7 @@ class CorridorKeyNodeBase:
     bl_label = NODE_LABEL
 
     temporal: EnumProperty(
-        name="Time Awareness", default="AUTO",
+        name="Time Awareness", default="1",
         description="How many neighboring frames the first stage processes together",
         items=TIME_AWARENESS_ITEMS,
     )
@@ -55,7 +54,7 @@ class CorridorKeyNodeBase:
     larger_batches: BoolProperty(
         name="Larger Batches",
         description="Use larger internal batches for manual frame windows. This can speed up analysis and uses more memory",
-        default=False,
+        default=runtime_target.is_mps(),
     )
     start_frame: IntProperty(name="Start Frame", default=1, update=set_start_frame)
     bake_end: IntProperty(name="End Frame", default=1)
@@ -69,6 +68,7 @@ class CorridorKeyNodeBase:
 
     def init(self, _context):
         tree = bpy.data.node_groups.new("CorridorKey2.0", "CompositorNodeTree")
+        tree["corridorkey_layout"] = 1  # Unversioned graphs also use layout 1.
         tree.color_tag = "MATTE"
         image_input = tree.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
         image_input.hide_value = True
@@ -103,7 +103,14 @@ class CorridorKeyNodeBase:
         self.width = 245
 
     def copy(self, source_node):
-        self.node_tree = source_node.node_tree.copy()
+        original = source_node.node_tree
+        if original is None:
+            return
+        self.node_tree = original.copy()
+        # A whole-tree copy replaces the inherited pointer before Blender counts
+        # it. Keep the referenced graph alive until Blender recounts on load.
+        if original.users == 0:
+            original.use_extra_user = True
         if node_key(source_node) in JOBS:
             sync_analysis_controls(self.node_tree)
             self.status = ""
@@ -123,6 +130,14 @@ class CorridorKeyNodeBase:
                 bpy.app.timers.register(cleanup_deleted_nodes)
 
     def draw_buttons(self, context, layout):
+        if self.node_tree is None:
+            layout.label(text="Missing node tree. Restore a backup.", icon="ERROR")
+            return
+        if any(name not in self.node_tree.nodes for name in SEQUENCE_NODES):
+            layout.label(text="Missing internal nodes. Restore a backup.", icon="ERROR")
+            return
+        if cache.shared_strip_group(context.scene, self.id_data):
+            layout.label(text="Shared group. Bake fits one strip.", icon="ERROR")
         job = JOBS.get(node_key(self))
         baked = has_bake(self)
         fields = layout.column()
@@ -158,7 +173,7 @@ class CorridorKeyNodeBase:
                 layout.label(text=job.message)
             else:
                 layout.progress(factor=job.progress, type="BAR", text=job.message)
-            layout.label(text=job.timing.label(job.show_time_estimate))
+            layout.label(text=job.timing.label())
         elif baked:
             missing = cache_missing(self, context.scene.frame_current)
             if missing:
@@ -260,6 +275,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.NODE_MT_category_compositor_keying.append(draw_keying_menu)
     bpy.app.handlers.load_post.append(restore_node_state)
+    bpy.app.handlers.depsgraph_update_pre.append(cache.sync_strip_bakes)
 
 
 def unregister():
@@ -274,6 +290,7 @@ def unregister():
         job.cancel(None)
     model_session.unload()
     bpy.app.handlers.load_post.remove(restore_node_state)
+    bpy.app.handlers.depsgraph_update_pre.remove(cache.sync_strip_bakes)
     bpy.types.NODE_MT_category_compositor_keying.remove(draw_keying_menu)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

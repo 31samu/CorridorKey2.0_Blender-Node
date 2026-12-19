@@ -166,8 +166,8 @@ class Timing:
             else:
                 self.remaining = None
 
-    def label(self, show_estimate=True):
+    def label(self):
         text = f"Elapsed {duration(time.monotonic() - self.started)}"
-        if show_estimate and self.remaining is not None and self.remaining >= 1:
+        if self.remaining is not None and self.remaining >= 1:
             text += f" · Stage ~{duration(self.remaining)} left"
         return text
