@@ -1,4 +1,5 @@
-# ![my CorridorKey logo](images/corridorkey.png) CorridorKey 2.0 for Blender
+# CorridorKey 2.0 for Blender
+ ![my CorridorKey logo](images/corridorkey.png) 
 
 Key green- & blue-screen footage in Blender (5.3 or later).
 This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](https://github.com/nikopueringer/CorridorKey2.0). It is not affiliated. The extension uses an optimised fork [🔗](https://github.com/31samu/CorridorKey2.0).
