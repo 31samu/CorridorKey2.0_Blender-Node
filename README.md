@@ -10,14 +10,12 @@ Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
 **Install with Blender updates** \
 Enable *Allow Online Access*. In *Preferences → Get Extensions → Repositories → + → Add Remote Repository*, paste this URL and enable *Check for Updates on Startup*.
-
 ```text
-https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/index.json
+https://extensions.e1samu.com/index.json
 ```
+In *Get Extensions* search for *CorridorKey Pytorch Node* and install it. Open its add-on preferences and click *Set Up CorridorKey* if prompted. After an extension update, check there for *Update MPS Backend* or *Update CUDA Backend*.
 
-Install **CorridorKey PyTorch Node** in **Get Extensions**. Open its add-on preferences and click **Set Up CorridorKey** if prompted. After an extension update, check there for **Update MPS Backend** or **Update CUDA Backend**.
-
-Already installed from disk? [Switch to repository updates](Setup.md#switching-from-install-from-disk) before enabling the new copy. Manual ZIP installs do not receive Blender update notifications.
+[Switch from manual install to repository updates](Setup.md#switching-from-install-from-disk).
 
 <details> 
 <summary> <h2 style="display:inline-block">ㅤTesters wantedㅤ🙏ㅤ(expand)

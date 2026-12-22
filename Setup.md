@@ -21,7 +21,7 @@ In Blender 5.3 or later, enable **Allow Online Access**. Use Apple Silicon for M
 1. Choose **Preferences → Get Extensions → Repositories → + → Add Remote Repository**. Paste the following URL and enable **Check for Updates on Startup** in the repository settings.
 
    ```text
-   https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/index.json
+   https://extensions.e1samu.com/index.json
    ```
 
 2. Search **Get Extensions** for **CorridorKey PyTorch Node** and click **Install**. For a manual installation, choose **Install from Disk** and select the ZIP instead. Manual installations do not receive repository updates.
