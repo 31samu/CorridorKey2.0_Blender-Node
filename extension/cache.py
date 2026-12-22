@@ -11,7 +11,7 @@ import bpy
 
 from . import analysis, setup_ui, torch_backend
 from .node_tree import NODE_IDS, add_range_playback, update_image_output
-from .sequences import KEYED_FRAMES, SEQUENCE_NODES
+from .sequences import KEYED_FRAMES, RAW_FOREGROUND, SEQUENCE_NODES
 
 
 @cache
@@ -31,6 +31,35 @@ def cache_root(prefs):
     return setup_ui.runtime_root().parent / "analysis-cache"
 
 
+def use_matte_only(tree):
+    # Keep the original sockets identifiable so Clear Bake can restore the graph.
+    keyed = tree.nodes[KEYED_FRAMES]
+    group = next(n for n in tree.nodes if n.type == "GROUP_INPUT")
+    for original, replacement in (
+        (keyed.outputs["Alpha"], keyed.outputs["Image"]),
+        (tree.nodes[RAW_FOREGROUND].outputs["Image"], group.outputs["Image"]),
+    ):
+        route = tree.nodes.new("NodeReroute")
+        route["matte_source"] = original.node.name
+        tree.links.new(replacement, route.inputs[0])
+        for link in list(original.links):
+            tree.links.new(route.outputs[0], link.to_socket)
+    tree["matte_only"] = True
+
+
+def restore_color_sources(tree):
+    if not tree.get("matte_only"):
+        return
+    for route in list(tree.nodes):
+        name = route.get("matte_source")
+        if name in SEQUENCE_NODES:
+            original = tree.nodes[name].outputs["Alpha" if name == KEYED_FRAMES else "Image"]
+            for link in list(route.outputs[0].links):
+                tree.links.new(original, link.to_socket)
+            tree.nodes.remove(route)
+    del tree["matte_only"]
+
+
 def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
     located = [(sequence, *sequence.locate(frame_count)) for sequence in sequences]
     images = {}
@@ -38,7 +67,12 @@ def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
         for sequence, first_frame, offset in located:
             image = bpy.data.images.load(str(first_frame), check_existing=False)
             images[sequence.node_name] = image, offset
-            image.source = "SEQUENCE"
+            if sequence.extension == ".mov":
+                if image.source != "MOVIE" or image.frame_duration != frame_count or image.depth not in (32, 64, 128):
+                    raise ValueError(f"Expected a {frame_count}-frame movie with alpha, got "
+                                     f"{image.frame_duration} frames at {image.depth} bits per pixel.")
+            else:
+                image.source = "SEQUENCE"
             image.filepath = str(first_frame)
             image.alpha_mode = sequence.alpha_mode
             if sequence.color_space is not None:
@@ -59,6 +93,8 @@ def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
         source.use_auto_refresh = True
         if previous and previous.users == 0:
             bpy.data.images.remove(previous)
+    if RAW_FOREGROUND not in images:
+        use_matte_only(tree)
     if strip:
         tree["bake_strip"] = strip.name
         tree["bake_offset"] = start_frame - round(strip.content_start)
@@ -119,7 +155,7 @@ def has_bake(node):
 
 def cache_missing(node, frame):
     # Check only the first and displayed frames, never scan a whole clip on redraw.
-    for name in SEQUENCE_NODES:
+    for name in (KEYED_FRAMES,) if node.node_tree.get("matte_only") else SEQUENCE_NODES:
         source = node.node_tree.nodes[name]
         image = source.image
         if not image or not image.filepath:
@@ -127,6 +163,8 @@ def cache_missing(node, frame):
         path = Path(bpy.path.abspath(image.filepath, library=image.library))
         if not path.is_file():
             return True
+        if image.source == "MOVIE":
+            continue
         offset = min(max(frame - source.frame_start, 0), source.frame_duration - 1)
         if offset and (number := re.search(r"[0-9]+$", path.stem)):
             digits = str(int(number[0]) + offset).zfill(len(number[0]))
@@ -141,7 +179,7 @@ def image_path(image):
 
 def bake_cache_directory(tree):
     keyed_path = image_path(tree.nodes[KEYED_FRAMES].image)
-    result = keyed_path.parent.parent
+    result = keyed_path.parent if keyed_path.suffix == ".mov" else keyed_path.parent.parent
     job = result.parent
     if result.name != "result" or not re.fullmatch(r"[0-9a-f]{32}", job.name):
         return None
@@ -162,12 +200,15 @@ def bake_cache_directory(tree):
         image = tree.nodes[name].image
         if image:
             path = image_path(image)
+            if path.suffix == ".mov" and path.name != "baked-input_cutout.mov":
+                return None
             if (name, path.parent, path.suffix) not in expected:
                 return None
     return job
 
 
 def detach_sequences(tree):
+    restore_color_sources(tree)
     for key in ("bake_strip", "bake_offset"):
         if key in tree:
             del tree[key]

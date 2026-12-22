@@ -16,6 +16,47 @@ def new_node(addon):
     return tree, source, node
 
 
+def check_overlap(addon, root):
+    from extension import refresh_overlap
+    # Simulate updating the extension with a pre-panel node already on screen.
+    with patch("extension.add_overlap_panel"):
+        tree, _, node = new_node(addon)
+    assert len(node.panel_states) == 2
+    node.show_overlap = True
+    node.overlap = 35
+    node.carry_confidence = 0.75
+    tree.links.remove(node.inputs["Image"].links[0])
+    addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
+    refresh_overlap()
+    assert len(node.panel_states) == 3 and not node.panel_states[-1].is_collapsed
+    assert node.overlap == 35 and node.carry_confidence == 0.75
+
+    tree, _, node = new_node(addon)
+    tree.links.remove(node.inputs["Image"].links[0])
+    panels = [item for item in node.node_tree.interface.items_tree if item.item_type == "PANEL"]
+    assert [panel.name for panel in panels] == ["Additional Outputs", "Alpha Hint Settings", "Overlap"]
+    names = ["Temporal Overlap", "Carry Hint", "Carry Hint Confidence"]
+    assert [item.name for item in panels[-1].interface_items] == names
+    node.panel_states[-1].is_collapsed = False
+    for mode, overlap, carry, expected in (
+        ("1", 50, True, (False, False, False)),
+        ("4", 50, True, (True, True, True)),
+        ("4", 0, True, (True, False, False)),
+        ("CUSTOM", 50, False, (True, True, False)),
+        ("AUTO", 50, True, (False, True, True)),
+    ):
+        node.temporal = mode
+        node.inputs[names[0]].default_value = overlap
+        node.inputs[names[1]].default_value = carry
+        addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
+        refresh_overlap()
+        assert (node.overlap, node.carry_hint) == (overlap, carry)
+        assert all(not node.inputs[name].hide for name in names)
+        assert tuple(not node.inputs[name].is_inactive for name in names) == expected
+    addon.sync_analysis_controls(node.node_tree, running=True)
+    assert all(node.inputs[name].is_inactive for name in names)
+
+
 def check_defaults(addon, root):
     addons = bpy.context.preferences.addons
     entry = addons.new()
@@ -37,19 +78,43 @@ def check_defaults(addon, root):
         tree, source, original = new_node(addon)
         assert original.node_tree["corridorkey_layout"] == 1
         assert original.temporal == "1"
-        assert original.larger_batches == addon.runtime_target.is_mps()
+        assert not hasattr(original, "larger_batches")
+        assert prefs.default_larger_batches == addon.runtime_target.is_mps()
         prefs.default_larger_batches = False
         prefs.default_temporal = "CUSTOM"
         prefs.default_window_size = 7
+        assert original.resolution_preset == prefs.default_resolution_preset == "100"
+        for owner, prop in ((original, "resolution_preset"), (prefs, "default_resolution_preset")):
+            items = owner.bl_rna.properties[prop].enum_items
+            assert [item.name for item in items] == ["100%", "50%", "25%", "Custom"]
+        prefs.default_resolution_preset = "25"
+        assert prefs.default_resolution_percent == 25
+        prefs.default_resolution_percent = 1
+        assert prefs.default_resolution_percent == 1 and prefs.default_resolution_preset == "CUSTOM"
+        prefs.default_resolution_percent = 75
+        assert prefs.default_resolution_preset == "CUSTOM"
+        prefs.default_overlap = 30
+        prefs.default_carry_hint = False
+        prefs.default_carry_confidence = 0.5
         prefs.default_custom_range = True
         prefs.default_expand_outputs = True
         prefs.default_despill_strength = 0.25
         prefs.default_hint_confidence = 0.75
         node = tree.nodes.new(addon.NODE_ID)
-        assert not node.larger_batches
+        assert (original.resolution_percent, original.overlap, original.carry_hint) == (100, 50, True)
+        assert (node.resolution_percent, node.overlap, node.carry_hint, node.carry_confidence) == (75, 30, False, 0.5)
+        assert node.resolution_preset == "CUSTOM"
+        node.resolution_preset = "50"
+        assert addon.inference_options(node, prefs, None, root)["model_scale"] == 0.5
+        node.resolution_preset = "CUSTOM"
+        assert node.resolution_percent == 50 and node.resolution_preset == "CUSTOM"
+        node.resolution_percent = 1
+        assert addon.inference_options(node, prefs, None, root)["model_scale"] == 0.01
+        node.resolution_percent = 75
+        assert not addon.inference_options(node, prefs, None, root)["larger_batches"]
         assert node.temporal == "CUSTOM" and node.window_size == 7
         assert original.temporal == "1"
-        assert original.larger_batches == addon.runtime_target.is_mps()
+        assert not addon.inference_options(original, prefs, None, root)["larger_batches"]
         assert node.custom_range and (node.start_frame, node.bake_end) == (13, 27)
         assert node.inputs[addon.DESPILL_STRENGTH].default_value == 0.25
         assert node.inputs[addon.HINT_CONFIDENCE].default_value == 0.75
@@ -65,10 +130,11 @@ def check_defaults(addon, root):
         strip.modifiers.new("Keying", "COMPOSITOR").node_group = tree
         prefs.default_expand_outputs = False
         prefs.default_expand_hint = True
+        prefs.default_expand_overlap = True
         other = tree.nodes.new(addon.NODE_ID)
         assert (other.start_frame, other.bake_end) == (22, 25)
-        assert [p.is_collapsed for p in other.panel_states] == [True, False]
-        assert [p.is_collapsed for p in node.panel_states] == [False, True]
+        assert [p.is_collapsed for p in other.panel_states] == [True, False, False]
+        assert [p.is_collapsed for p in node.panel_states] == [False, True, True]
     finally:
         addons.remove(entry)
 
@@ -261,3 +327,122 @@ def check_release_after_job(addon, root):
         publish.assert_called_once()
         finish.assert_called_once()
     assert frame.is_file() and not marker.exists()
+
+
+def check_register_rollback(addon, root):
+    import extension
+
+    # A leftover node class from this same extension should not blame the old MPS extension.
+    try:
+        addon.register()
+        assert False, "expected RuntimeError when already registered"
+    except RuntimeError as error:
+        assert "partially registered" in str(error)
+
+    addon.unregister()
+    try:
+        # A legacy node class from another module still reports the old MPS extension.
+        class OldMPSNode(bpy.types.CompositorNodeCustomGroup):
+            bl_idname = addon.LEGACY_NODE_ID
+            bl_label = "Old MPS"
+
+        bpy.utils.register_class(OldMPSNode)
+        try:
+            try:
+                addon.register()
+                assert False, "expected RuntimeError for foreign legacy node"
+            except RuntimeError as error:
+                assert "old CorridorKey MPS extension" in str(error)
+        finally:
+            bpy.utils.unregister_class(OldMPSNode)
+
+        # Failing partway through CLASSES rolls back only the classes already registered.
+        real_register = bpy.utils.register_class
+        fail_on = extension.CLASSES[-1]
+
+        def fail_last(cls):
+            if cls is fail_on:
+                raise RuntimeError("class failed")
+            real_register(cls)
+
+        with patch.object(bpy.utils, "register_class", side_effect=fail_last):
+            try:
+                addon.register()
+                assert False, "expected RuntimeError from failing class"
+            except RuntimeError as error:
+                assert str(error) == "class failed"
+
+        assert bpy.types.Node.bl_rna_get_subclass_py(addon.LEGACY_NODE_ID) is None
+        assert bpy.types.Node.bl_rna_get_subclass_py(addon.NODE_ID) is None
+
+        # Failing after classes and early hooks are registered rolls everything back cleanly.
+        fake_bpy = SimpleNamespace(
+            types=bpy.types,
+            utils=bpy.utils,
+            app=SimpleNamespace(handlers=SimpleNamespace(
+                load_post=bpy.app.handlers.load_post,
+                depsgraph_update_pre=Mock(append=Mock(side_effect=RuntimeError("hook failed"))),
+            )),
+        )
+        with patch.object(extension, "bpy", fake_bpy):
+            try:
+                addon.register()
+                assert False, "expected RuntimeError from failing hook"
+            except RuntimeError as error:
+                assert str(error) == "hook failed"
+
+        assert bpy.types.Node.bl_rna_get_subclass_py(addon.LEGACY_NODE_ID) is None
+        assert bpy.types.Node.bl_rna_get_subclass_py(addon.NODE_ID) is None
+        assert extension.restore_node_state not in bpy.app.handlers.load_post
+        assert extension.draw_keying_menu not in bpy.types.NODE_MT_category_compositor_keying._dyn_ui_initialize()
+    finally:
+        addon.register()
+
+
+def check_hidden_group(addon, root):
+    from bl_ui import node_add_menu
+    from extension import refresh_overlap
+
+    def listed_groups(edit_tree):
+        shown = []
+        layout = Mock()
+        with (patch.object(node_add_menu.NodeMenu, "draw_group", classmethod(lambda cls, ctx, lay, grp: shown.append(grp.name))),
+              patch.object(node_add_menu.NodeMenu, "draw_menu", classmethod(lambda cls, ctx, lay, path="": None)),
+              patch.object(node_add_menu.NodeMenu, "new_empty_group", classmethod(lambda cls, lay: None)),
+              patch.object(node_add_menu.NodeMenu, "node_operator", classmethod(lambda cls, lay, *a, **kw: None))):
+            context = SimpleNamespace(space_data=SimpleNamespace(edit_tree=edit_tree), blend_data=bpy.data)
+            node_add_menu.NodeMenu.draw_group_menu(context, layout)
+        return shown
+
+    tree, _, node = new_node(addon)
+    tree.use_fake_user = True
+    user_group = bpy.data.node_groups.new("UserGroup", "CompositorNodeTree")
+    user_group.use_fake_user = True
+
+    assert node.node_tree.name.startswith(".")
+    assert listed_groups(tree) == ["UserGroup"]
+
+    # Simulate updating the extension while an older unhidden node is already on screen.
+    node.node_tree.name = "CorridorKey2.0"
+    tree.links.remove(node.inputs["Image"].links[0])
+    addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
+    refresh_overlap()
+    assert node.node_tree.name.startswith(".")
+    assert listed_groups(tree) == ["UserGroup"]
+
+    # Copying an unhidden legacy node tree also hides the duplicate's tree.
+    node.node_tree.name = "CorridorKey2.0"
+    duplicate = tree.copy().nodes[node.name]
+    assert duplicate.node_tree.name.startswith(".")
+
+    # Opening an older project hides CorridorKey's internal tree and leaves user groups alone.
+    node.node_tree.name = "CorridorKey2.0"
+    name = node.name
+    path = str(root / "legacy_group.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    reopened_tree = bpy.data.node_groups["Keying"]
+    reopened_node = reopened_tree.nodes[name]
+    assert reopened_node.node_tree.name.startswith(".")
+    assert "UserGroup" in bpy.data.node_groups
+    assert listed_groups(reopened_tree) == ["UserGroup"]

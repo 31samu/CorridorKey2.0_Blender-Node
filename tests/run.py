@@ -15,24 +15,26 @@ sys.dont_write_bytecode = True
 tests = Path(__file__).resolve().parent
 sys.path[:0] = [str(tests), str(tests.parent)]
 
-from cache import check_cache
+from cache import check_cache, check_prores
 from compositor import check_effects, check_upstream_groups, check_strip, check_render, check_strip_render
-from nodes import check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job
+from nodes import check_defaults, check_overlap, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job, check_register_rollback, check_hidden_group
 from pytorch_runtime import (
     check_macos_native_attention, check_model_session, check_runtime_lock, check_targets,
-    check_setup_progress, check_windows_install, check_windows_update,
+    check_setup_progress, check_repository_switch, check_update_notes, check_windows_install, check_windows_update,
 )
 
-checks = [check_defaults, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job, check_effects, check_upstream_groups, check_strip, check_cache]
+checks = [check_defaults, check_overlap, check_ranges, check_copy, check_inputs, check_estimate, check_cancel, check_release_after_job, check_register_rollback, check_hidden_group, check_effects, check_upstream_groups, check_strip, check_cache]
 if "--" in sys.argv and "--render" in sys.argv[sys.argv.index("--") + 1:]:
     checks.extend([check_render, check_strip_render])
+if "--" in sys.argv and "--prores" in sys.argv[sys.argv.index("--") + 1:]:
+    checks.append(check_prores)
 
 # Fail on new uses of deprecated Blender APIs in extension code.
 warnings.filterwarnings("error", category=DeprecationWarning, module=r"extension(\.|$)")
 import addon_api as addon
 extra = [
     check_model_session, check_runtime_lock, check_targets,
-    check_setup_progress, check_windows_install, check_windows_update, check_macos_native_attention,
+    check_setup_progress, check_repository_switch, check_update_notes, check_windows_install, check_windows_update, check_macos_native_attention,
 ]
 for check in checks + extra:
     bpy.ops.wm.read_factory_settings(use_empty=True)

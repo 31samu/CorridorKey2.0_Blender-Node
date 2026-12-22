@@ -6,41 +6,54 @@ This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](
 
 Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
-**[↓ Download 0.9.0 public beta](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.0.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
+**[↓ Manual Download 0.9.23](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.23.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
 
-## Public beta · Testers wanted 🙏
+**Install with Blender updates** \
+Enable *Allow Online Access*. In *Preferences → Get Extensions → Repositories → + → Add Remote Repository*, paste this URL and enable *Check for Updates on Startup*.
+
+```text
+https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/index.json
+```
+
+Install **CorridorKey PyTorch Node** in **Get Extensions**. Open its add-on preferences and click **Set Up CorridorKey** if prompted. After an extension update, check there for **Update MPS Backend** or **Update CUDA Backend**.
+
+Already installed from disk? [Switch to repository updates](Setup.md#switching-from-install-from-disk) before enabling the new copy. Manual ZIP installs do not receive Blender update notifications.
+
+<details> 
+<summary> <h2 style="display:inline-block">ㅤTesters wantedㅤ🙏ㅤ(expand)
+</h2></summary>
 I’m looking for reports from more Apple Silicon Macs and Windows PCs with NVIDIA GPUs.
 
 | Platform | Testing status |
 | --- | --- |
 | Apple Silicon · MPS | Tested on M1 iMac and M1 Pro. Reports from other chips and memory sizes are welcome. |
-| Windows x64 · NVIDIA CUDA | Experimental. Looking for testers with an RTX 30-series or newer GPU. See the driver and storage requirements [🔗](Setup.md#installation). |
-
-Linux and AMD GPUs aren’t supported in 0.9.0. If you can help test a future build, [let me know which OS and GPU you have](https://github.com/31samu/CorridorKey2.0_Blender-Node/issues/new).
-
-**To get started**, choose **Preferences → Get Extensions → Install from Disk** and select the ZIP. Enable **Allow Online Access**, then open **Preferences → Add-ons → CorridorKey PyTorch Node** and click **Set Up CorridorKey**.
+| Windows x64 · NVIDIA CUDA | Untested. Looking for testers with an RTX 30-series or newer GPU. See the driver and storage requirements [🔗](Setup.md#installation). |
+| Linux/AMD | not yet supported, if you can help/test, hit me up |
 
 **To share results**, [open a GitHub issue](https://github.com/31samu/CorridorKey2.0_Blender-Node/issues/new) and include the following details.
-- **Benchmark** — Run the [16-frame test](benchmark/README.md) and paste the contents of `results.json` in a code block.
-- **Bug report** — Include your OS, GPU, RAM, Blender and extension versions, the steps to reproduce the issue, and what you expected to see. For a bad matte, include the source resolution, frame range and whether you used the scene compositor or Sequencer. Check [setup and analysis logs](Setup.md#cache-and-diagnostics) for errors and remove personal paths before sharing.
+- **Benchmark** - Run the [16-frame test](benchmark/README.md) and paste the contents of `results.json` in a code block.
+- **Bug report** - Include your OS, GPU, RAM, Blender and extension versions, the steps to reproduce the issue, and what you expected to see. 
+- **Bad matte** - include the source resolution, frame range and whether you used the scene compositor or Sequencer. Check [setup and analysis logs](Setup.md#cache-and-diagnostics) for errors and remove personal paths before sharing.
+</details>
+ㅤ
 
 ![CorridorKey compositor node](images/node.webp)
 
 ## Performance
 
-16 frames at 720p · Single Frame · 16 GB unified memory · [Blender 5.3 benchmarks](performance.md#standard-blender-benchmark)
+16 frames at 720p · Single Frame · Larger Batches · [Blender 5.3 benchmarks](performance.md#standard-blender-benchmark)
 
 | Mac | Edition | Analyze | Per frame | Peak backend memory |
 | --- | --- | ---: | ---: | ---: |
-| M1 iMac | PyTorch MPS 0.8.13 · PyTorch attention | 45.67 s | 2.85 s | 3.42 GiB |
-| M1 Pro | PyTorch MPS 0.8.13 · PyTorch attention | 27.61 s | 1.73 s | 3.48 GiB |
-| M1 Pro | PyTorch MPS 0.8.13 · Native MPSGraph | 23.90 s | 1.49 s | 3.48 GiB |
+| M1 iMac | MPS 0.8.13 · PyTorch attention | 45.67 s | 2.85 s | 3.42 GiB |
+| M1 Pro | MPS 0.9.22 · PyTorch attention | 22.45 s | 1.40 s | 3.58 GiB |
+| M1 Pro | MPS 0.9.22 · Native MPSGraph | 19.88 s | 1.24 s | 3.56 GiB |
 
-Times are medians of three timed bakes after one warm-up. All 0.8.13 runs used optimized FP16 and Larger Batches. [Compare the two Macs with the same attention settings](performance.md#m1-imac-comparison).
+Times are medians of three timed bakes after one warm-up. [Compare the two Macs with the same attention settings](performance.md#m1-imac-comparison).
 
-[Run the benchmark on another device](benchmark/README.md). Save the [original Pexels video](https://videos.pexels.com/video-files/29985922/12867017_3840_2160_25fps.mp4) in the benchmark folder. The runner prepares the 720p clip locally and verifies all 50 frames before timing.
+[Run the benchmark on another device](benchmark/README.md). The newer benches use a Tears of Steel for analysis where old ones used a clip from Pexels (difference should be negligable).
 
-### notes
+## notes
 
 In the future, I want to support more platforms (please test) but feel free to take anything and do what you want with it. I only wanted a good integration of this amazing keyer in blender, I'm also happy if someone manages a better job (good luck ;)).
 This repository only contains the blender add-on, the backend is downloaded from this Corridorkey fork: https://github.com/31samu/CorridorKey2.0

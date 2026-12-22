@@ -19,6 +19,11 @@ class OutputSequence:
     color_space: str | None = None
 
     def locate(self, frame_count):
+        if self.extension == ".mov":
+            movie = self.folder / "baked-input_cutout.mov"
+            if not movie.is_file() or not movie.stat().st_size:
+                raise ValueError("Missing or empty ProRes cache.")
+            return movie, 0
         frames = sorted(self.folder.rglob(f"*{self.extension}"))
         if len(frames) != frame_count:
             raise ValueError(

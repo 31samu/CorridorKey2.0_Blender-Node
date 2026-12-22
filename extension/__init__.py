@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import CompositorNodeCustomGroup
 
 from . import (
@@ -17,12 +17,14 @@ from .jobs import (
     cleanup_deleted_nodes,
 )
 from .node_tree import (
+    CARRY_CONFIDENCE, CARRY_HINT, OVERLAP, RESOLUTION, resolution_preset, OVERLAP_SETTINGS,
+    add_overlap_panel, find_node, overlap_enabled, socket_property, sync_overlap,
     ALL_FRAMES, ANALYSIS_BUSY_MESSAGE, ANALYSIS_SETTINGS, DESPILL_SCREEN,
-    DESPILL_STRENGTH, FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, LEGACY_NODE_ID,
-    NODE_ID, NODE_IDS, NODE_LABEL, RUNNING_STATUS, TIME_AWARENESS_ITEMS, WINDOW_SIZE,
-    add_live_despill, add_mask_preview, add_processing_sockets, analysis_range,
-    image_is_linked, node_key, organize_sockets, source_range, sync_analysis_controls,
-    update_image_output,
+    DESPILL_STRENGTH, FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, INTERNAL_TREE_NAME,
+    LEGACY_NODE_ID, NODE_ID, NODE_IDS, NODE_LABEL, RUNNING_STATUS, TIME_AWARENESS_ITEMS,
+    WINDOW_SIZE, add_live_despill, add_mask_preview, add_processing_sockets, analysis_range,
+    hide_internal_tree, image_is_linked, node_key, organize_sockets, source_range,
+    sync_analysis_controls, update_image_output,
 )
 from .sequences import KEYED_FRAMES, SEQUENCE_NODES
 
@@ -42,6 +44,18 @@ def seed_custom_range(node, context):
         node.start_frame, node.bake_end = source_range(node, context.scene)
 
 
+pending_overlap = set()
+
+
+def refresh_overlap():
+    while pending_overlap:
+        node = find_node(pending_overlap.pop())
+        if node and node.node_tree and node.id_data.is_editable and node.node_tree.is_editable:
+            hide_internal_tree(node.node_tree)
+            add_overlap_panel(node)
+            sync_overlap(node)
+
+
 class CorridorKeyNodeBase:
     bl_label = NODE_LABEL
 
@@ -50,12 +64,17 @@ class CorridorKeyNodeBase:
         description="How many neighboring frames the first stage processes together",
         items=TIME_AWARENESS_ITEMS,
     )
-    window_size: IntProperty(**WINDOW_SIZE)
-    larger_batches: BoolProperty(
-        name="Larger Batches",
-        description="Use larger internal batches for manual frame windows. This can speed up analysis and uses more memory",
-        default=runtime_target.is_mps(),
+    resolution_percent: IntProperty(**RESOLUTION)
+    custom_resolution: BoolProperty(options={"HIDDEN"})
+    resolution_preset: EnumProperty(**resolution_preset("resolution_percent"))
+    show_overlap: BoolProperty(
+        name="Overlap", options=set(),
+        description="Show temporal overlap and carry hint settings",
     )
+    overlap: IntProperty(**socket_property(OVERLAP))
+    carry_hint: BoolProperty(**socket_property(CARRY_HINT))
+    carry_confidence: FloatProperty(**socket_property(CARRY_CONFIDENCE))
+    window_size: IntProperty(**WINDOW_SIZE)
     start_frame: IntProperty(name="Start Frame", default=1, update=set_start_frame)
     bake_end: IntProperty(name="End Frame", default=1)
     # Preserve the stored range of older nodes. New nodes use the add-on preference.
@@ -67,7 +86,7 @@ class CorridorKeyNodeBase:
     last_job: StringProperty(options={"HIDDEN"}, subtype="DIR_PATH")
 
     def init(self, _context):
-        tree = bpy.data.node_groups.new("CorridorKey2.0", "CompositorNodeTree")
+        tree = bpy.data.node_groups.new(INTERNAL_TREE_NAME, "CompositorNodeTree")
         tree["corridorkey_layout"] = 1  # Unversioned graphs also use layout 1.
         tree.color_tag = "MATTE"
         image_input = tree.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
@@ -89,8 +108,13 @@ class CorridorKeyNodeBase:
         hint_frames = FIRST_FRAME
         if prefs:
             self.temporal = prefs.default_temporal
+            self.resolution_percent = prefs.default_resolution_percent
+            self.custom_resolution = prefs.custom_resolution
+            self.show_overlap = prefs.default_expand_overlap
+            self.overlap = prefs.default_overlap
+            self.carry_hint = prefs.default_carry_hint
+            self.carry_confidence = prefs.default_carry_confidence
             self.window_size = prefs.default_window_size
-            self.larger_batches = runtime_target.is_mps() and prefs.default_larger_batches
             self.inputs[DESPILL_SCREEN].default_value = prefs.default_screen
             self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
             self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
@@ -101,12 +125,14 @@ class CorridorKeyNodeBase:
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.custom_range = prefs.default_custom_range if prefs else False
         self.width = 245
+        add_overlap_panel(self)
 
     def copy(self, source_node):
         original = source_node.node_tree
         if original is None:
             return
         self.node_tree = original.copy()
+        hide_internal_tree(self.node_tree)
         # A whole-tree copy replaces the inherited pointer before Blender counts
         # it. Keep the referenced graph alive until Blender recounts on load.
         if original.users == 0:
@@ -143,13 +169,27 @@ class CorridorKeyNodeBase:
         fields = layout.column()
         fields.enabled = job is None and not baked
         linked = image_is_linked(self)
+        resolution = fields.split(factor=0.55, align=True)
+        resolution.label(text="Analysis Resolution")
+        resolution.prop(self, "resolution_preset", text="")
+        if self.resolution_preset == "CUSTOM":
+            fields.prop(self, "resolution_percent", text="Scale", slider=True)
         temporal = fields.split(factor=0.55, align=True)
         temporal.label(text="Time Awareness")
         temporal.prop(self, "temporal", text="")
         if self.temporal == "CUSTOM":
             fields.prop(self, "window_size")
-        if runtime_target.is_mps() and self.temporal != "AUTO":
-            fields.prop(self, "larger_batches")
+        # Native socket changes have no per-node callback. Defer graph edits
+        # until after Blender has finished drawing the node.
+        combine = self.node_tree.nodes.get(OVERLAP_SETTINGS)
+        # Updating the extension in an open project bypasses load_post.
+        missing = not combine and OVERLAP["name"] not in self.inputs and ANALYSIS_SETTINGS in self.outputs
+        stale = combine and tuple(s.is_linked for s in combine.inputs) != overlap_enabled(self)
+        unhidden = not self.node_tree.name.startswith(".")
+        if (missing or stale or unhidden) and self.id_data.is_editable and self.node_tree.is_editable:
+            pending_overlap.add(node_key(self))
+            if not bpy.app.timers.is_registered(refresh_overlap):
+                bpy.app.timers.register(refresh_overlap)
         frame_row = fields.split(factor=0.48)
         frame_row.prop(self, "custom_range")
         if baked:
@@ -175,6 +215,8 @@ class CorridorKeyNodeBase:
                 layout.progress(factor=job.progress, type="BAR", text=job.message)
             layout.label(text=job.timing.label())
         elif baked:
+            if self.node_tree.get("matte_only"):
+                layout.label(text="Matte only · Input colors", icon="INFO")
             missing = cache_missing(self, context.scene.frame_current)
             if missing:
                 layout.label(text="Bake files missing", icon="ERROR")
@@ -183,8 +225,9 @@ class CorridorKeyNodeBase:
             row.operator("node.corridorkey_pytorch_clear_bake", text="Clear Bake").node_name = self.name
             image = self.node_tree.nodes[KEYED_FRAMES].image
             path = Path(bpy.path.abspath(image.filepath, library=image.library))
-            if not missing or path.parent.parent.parent.is_dir():
-                draw_cache_folder(row, path.parent.parent.parent)
+            job_folder = path.parent.parent if image.source == "MOVIE" else path.parent.parent.parent
+            if not missing or job_folder.is_dir():
+                draw_cache_folder(row, job_folder)
         else:
             busy = bool(JOBS) and linked
             label = ANALYSIS_BUSY_MESSAGE if busy else "Analyze"
@@ -255,34 +298,57 @@ CLASSES = (
 
 @bpy.app.handlers.persistent
 def restore_node_state(_filepath):
+    pending_overlap.clear()
     PENDING_DELETIONS.clear()
     # A project saved mid-run includes the disabled settings link, but no worker.
-    for tree in bpy.data.node_groups:
+    for tree in tuple(bpy.data.node_groups):
         if tree.bl_idname != "CompositorNodeTree" or not tree.is_editable:
             continue
         for node in tree.nodes:
             if node.bl_idname not in NODE_IDS or not node.node_tree or not node.node_tree.is_editable:
                 continue
+            hide_internal_tree(node.node_tree)
+            add_overlap_panel(node)
             if node.status == RUNNING_STATUS:
                 sync_analysis_controls(node.node_tree)
                 node.status = "Analysis interrupted. Run again."
 
 
 def register():
-    if bpy.types.Node.bl_rna_get_subclass_py(LEGACY_NODE_ID) is not None:
+    existing = bpy.types.Node.bl_rna_get_subclass_py(LEGACY_NODE_ID)
+    if existing is not None:
+        if existing.__module__ == __name__:
+            raise RuntimeError("CorridorKey PyTorch is partially registered from an earlier error. Restart Blender and enable it again.")
         raise RuntimeError("Disable the old CorridorKey MPS extension before enabling CorridorKey PyTorch.")
-    for cls in CLASSES:
-        bpy.utils.register_class(cls)
-    bpy.types.NODE_MT_category_compositor_keying.append(draw_keying_menu)
-    bpy.app.handlers.load_post.append(restore_node_state)
-    bpy.app.handlers.depsgraph_update_pre.append(cache.sync_strip_bakes)
+    registered = []
+    hooks = []
+    try:
+        for cls in CLASSES:
+            bpy.utils.register_class(cls)
+            registered.append(cls)
+        for collection, callback in (
+            (bpy.types.NODE_MT_category_compositor_keying, draw_keying_menu),
+            (bpy.app.handlers.load_post, restore_node_state),
+            (bpy.app.handlers.depsgraph_update_pre, cache.sync_strip_bakes),
+        ):
+            collection.append(callback)
+            hooks.append((collection, callback))
+    except BaseException:
+        for collection, callback in reversed(hooks):
+            collection.remove(callback)
+        for cls in reversed(registered):
+            bpy.utils.unregister_class(cls)
+        raise
 
 
 def unregister():
+    if bpy.app.timers.is_registered(refresh_overlap):
+        bpy.app.timers.unregister(refresh_overlap)
     cache.timing_history.cache_clear()
     setup_ui.clear_managed_paths_cache()
     if bpy.app.timers.is_registered(cleanup_deleted_nodes):
         bpy.app.timers.unregister(cleanup_deleted_nodes)
+    pending_overlap.clear()
     PENDING_DELETIONS.clear()
     if setup_ui.active_setup is not None:
         setup_ui.active_setup.cancel(None)

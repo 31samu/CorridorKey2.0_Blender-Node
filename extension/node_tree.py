@@ -10,6 +10,13 @@ NODE_ID = "CompositorNodeCorridorKeyPyTorch"
 LEGACY_NODE_ID = "CompositorNodeCorridorKeyMPS"
 NODE_IDS = {NODE_ID, LEGACY_NODE_ID}
 NODE_LABEL = f"CorridorKey2.0 ({BACKEND_NAME})"
+INTERNAL_TREE_NAME = ".CorridorKey2.0"
+
+
+def hide_internal_tree(tree):
+    """Prefix the internal group name with a dot so Blender omits it from Group menus and search."""
+    if tree and tree.is_editable and not tree.name.startswith("."):
+        tree.name = "." + tree.name
 
 RUNNING_STATUS = "Waiting for analysis result."
 ANALYSIS_BUSY_MESSAGE = "Wait for analysis to finish."
@@ -28,11 +35,125 @@ HINT_DESCRIPTION = "Rough alpha for Start Frame or every analyzed frame. A white
 DEFAULT_HINT_CONFIDENCE = 0.8
 DEFAULT_DESPILL = 0.75
 TIME_AWARENESS_ITEMS = (
-    ("AUTO", "Automatic", "Use the largest frame window estimated to fit available GPU memory at this resolution"),
+    ("AUTO", "Fit to Memory", "Use the largest frame window estimated to fit available GPU memory at the current analysis resolution"),
     ("1", "Single Frame", "Use one frame per Stage 1 window"),
-    ("4", "Four Frames", "Use four-frame Stage 1 windows with a two-frame stride"),
+    ("4", "Four Frames", "Use four-frame Stage 1 windows with an adjustable overlap"),
     ("CUSTOM", "Custom", "Set the number of frames processed together in Stage 1"),
 )
+RESOLUTION = dict(
+    name="Analysis Resolution", subtype="PERCENTAGE", default=100, min=1, max=100,
+    description="Scale each dimension for inference. Lower values can lose fine detail. Output stays full size",
+)
+
+
+def resolution_preset(percent_attr):
+    # Keep the saved percentage authoritative, including on pre-preset nodes.
+    def get_preset(owner):
+        percent = getattr(owner, percent_attr)
+        return percent if not owner.custom_resolution and percent in (100, 50, 25) else 0
+
+    def set_preset(owner, value):
+        owner.custom_resolution = value == 0
+        if value:
+            setattr(owner, percent_attr, value)
+
+    return dict(
+        name="Analysis Resolution", description=RESOLUTION["description"],
+        items=(
+            ("100", "100%", "Analyze at input resolution", 100),
+            ("50", "50%", "Halve each input dimension", 50),
+            ("25", "25%", "Use a quarter of each input dimension", 25),
+            ("CUSTOM", "Custom", "Set a percentage from 1 to 100", 0),
+        ),
+        get=get_preset, set=set_preset, options=set(),
+    )
+
+
+OVERLAP = dict(
+    name="Temporal Overlap", subtype="PERCENTAGE", default=50, min=0, max=100,
+    description="Frames shared by successive windows, rounded to whole frames. Windows advance at least one frame",
+)
+CARRY_HINT = dict(
+    name="Carry Hint", default=True,
+    description="Reuse predicted mattes in overlapping windows, replacing supplied hints on shared frames",
+)
+CARRY_CONFIDENCE = dict(
+    name="Carry Hint Confidence", default=0.95, min=0.0, max=1.0,
+    description="Trust in predicted mattes. Disable Carry Hint to preserve supplied hints",
+)
+
+
+OVERLAP_CONTROLS = (OVERLAP, CARRY_HINT, CARRY_CONFIDENCE)
+OVERLAP_SETTINGS = "Overlap Settings"
+
+
+def socket_property(spec):
+    """Preserve pre-panel RNA values until the node has its new sockets."""
+    def read(node, stored, is_set):
+        socket = node.inputs.get(spec["name"])
+        return socket.default_value if socket else stored
+
+    def write(node, value, stored, is_set):
+        socket = node.inputs.get(spec["name"])
+        if socket:
+            socket.default_value = value
+        return value
+
+    return dict(spec, get_transform=read, set_transform=write)
+
+
+def add_overlap_panel(node):
+    tree = node.node_tree
+    if tree.interface.items_tree.get(OVERLAP["name"]):
+        return
+    settings = next((n for n in tree.nodes if n.label == ANALYSIS_SETTINGS), None)
+    if not settings or not settings.inputs["X"].is_linked:
+        return
+    values = (node.overlap, node.carry_hint, node.carry_confidence)
+    panel = tree.interface.new_panel("Overlap", default_closed=not node.show_overlap)
+    for spec, kind, value in zip(OVERLAP_CONTROLS, ("Int", "Bool", "Float"), values, strict=True):
+        socket = tree.interface.new_socket(name=spec["name"], in_out="INPUT", parent=panel,
+                                           socket_type="NodeSocket" + kind, description=spec["description"])
+        if kind != "Bool":
+            socket.subtype = "PERCENTAGE" if kind == "Int" else "FACTOR"
+            socket.min_value, socket.max_value = spec["min"], spec["max"]
+        socket.default_value = spec["default"]
+        node.inputs[spec["name"]].default_value = value
+
+    # Route only applicable inputs into the existing private settings output.
+    combine = tree.nodes.new("ShaderNodeCombineXYZ")
+    combine.name = OVERLAP_SETTINGS
+    mix = tree.nodes.new("ShaderNodeMath")
+    mix.operation = "ADD"
+    tree.links.new(settings.inputs["X"].links[0].from_socket, mix.inputs[0])
+    tree.links.new(combine.outputs[0], mix.inputs[1])
+    tree.links.new(mix.outputs[0], settings.inputs["X"])
+    sync_overlap(node)
+
+
+def overlap_enabled(node):
+    frames = 0 if node.temporal == "AUTO" else int(time_awareness(node))
+    carry = not frames or frames > window_stride(frames, node.overlap)
+    return frames > 1, carry, carry and node.carry_hint
+
+
+def sync_overlap(node):
+    tree = node.node_tree
+    combine = tree.nodes.get(OVERLAP_SETTINGS)
+    if not combine or not tree.is_editable:
+        return
+    inputs = next(n.outputs for n in tree.nodes if n.type == "GROUP_INPUT")
+    for spec, target, enabled in zip(OVERLAP_CONTROLS, combine.inputs, overlap_enabled(node), strict=True):
+        if enabled and not target.is_linked:
+            tree.links.new(inputs[spec["name"]], target)
+        elif not enabled and target.is_linked:
+            tree.links.remove(target.links[0])
+
+
+def window_stride(frames, overlap):
+    return max(1, frames - (frames * overlap + 50) // 100)
+
+
 WINDOW_SIZE = dict(
     name="Window Size", default=4, min=1, max=80,
     description="Frames per Stage 1 window. Larger windows use more memory",
@@ -383,7 +504,12 @@ def source_node(node):
     return source
 
 
-def source_size(node, scene):
+def input_size(node, scene, strip):
+    if strip:
+        elements = getattr(strip, "elements", ())
+        if elements and elements[0].orig_width and elements[0].orig_height:
+            return elements[0].orig_width, elements[0].orig_height
+        return scene.render.resolution_x, scene.render.resolution_y
     source = source_node(node)
     if source and source.bl_idname == "CompositorNodeImage" and source.image:
         width, height = source.image.size

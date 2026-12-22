@@ -17,6 +17,33 @@ import bpy
 from nodes import new_node
 
 
+def check_update_notes(addon, root):
+    runtime = addon.setup_runtime
+    prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="")
+    pins = runtime.PREVIOUS_BACKENDS
+    assert runtime.BACKEND_REVISION not in pins and len(set(pins)) == len(pins)
+    for checkout, message in (
+        (root / f"backend-{pins[0]}", "1 backend update behind"),
+        (root / f"backend-{pins[2]}", "3 backend updates behind"),
+        (root / ("backend-" + "a" * 40), "Backend update available"),
+        (root / "backend", "Backend update available"),
+        (runtime.backend_path(root), None),
+    ):
+        layout, update, links = Mock(), Mock(), Mock()
+        layout.row.side_effect = [update, links] if message else [links]
+        with patch.object(addon.setup_ui, "runtime_root", return_value=root):
+            addon.setup_ui.draw_setup(layout, prefs, (root / "python", checkout, root / "ffmpeg"), busy=True)
+        links.operator.assert_any_call("wm.url_open", text="Model License", icon="URL")
+        links.operator.assert_any_call("wm.path_open", text="Open Runtime Folder", icon="FILE_FOLDER")
+        if message:
+            layout.label.assert_any_call(text=message, icon="INFO")
+            update.operator.assert_called_once_with("wm.url_open", text="View Changes", icon="URL")
+            assert update.operator.return_value.url == "https://github.com/31samu/CorridorKey2.0/commits/mps-optimized/"
+            assert not update.row.return_value.enabled
+        else:
+            layout.label.assert_called_once()
+
+
 def backend_archive(revision):
     data = BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as archive:
@@ -31,6 +58,34 @@ def fixture_files(root, files):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("test")
         path.chmod(0o755)
+
+
+def check_repository_switch(addon, root):
+    target = addon.runtime_target.MPS
+    package = "corridorkey_pytorch_compositor"
+    remote = f"bl_ext.corridorkey.{package}"
+
+    def storage(name, *, path, create=False):
+        folder = root / name / path
+        if create:
+            folder.mkdir(parents=True, exist_ok=True)
+        return str(folder)
+
+    with (patch.object(addon.setup_ui, "ADDON_ID", remote),
+          patch.object(addon.runtime_target, "TARGET", target),
+          patch.object(bpy.utils, "extension_path_user", storage)):
+        current = root / remote / target.folder
+        assert addon.setup_ui.runtime_root() == current
+        for name in ("corridorkey_mps_compositor", package):
+            local = root / f"bl_ext.user_default.{name}" / target.folder
+            fixture_files(local, [target.python, target.ffmpeg, "ready"])
+            (local / "ready").write_text("")
+            assert addon.setup_ui.runtime_root() != local
+            fixture_files(local / target.legacy_checkout, ["infer.py", *addon.setup_runtime.MODEL_FILES])
+            assert addon.setup_ui.runtime_root(create=True) == local
+            assert not current.exists()
+        current.mkdir(parents=True)
+        assert addon.setup_ui.runtime_root() == current
 
 
 def check_windows_update(addon, root):
@@ -106,7 +161,7 @@ def check_targets(addon, root):
     scene.compositor_effects.new("Keying").node_group = tree
     context = SimpleNamespace(scene=scene, space_data=SimpleNamespace(node_tree=tree))
     prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="", exr_dtype="half",
-                            native_attention=True, mps_optimized=True)
+                            native_attention=True, mps_optimized=True, default_larger_batches=True)
     node.temporal = "1"
     checkout = addon.setup_runtime.backend_path(root)
     paths = (root / "python", checkout, root / "ffmpeg")
@@ -114,16 +169,25 @@ def check_targets(addon, root):
           patch.object(addon.torch_backend, "validate_runtime"),
           patch.object(targets, "TARGET", targets.CUDA)):
         assert not addon.setup_ui.update_available()
-        for fmt in ("ZIP", "NONE", "PNG", "PNG10"):
+        for fmt in ("PIZ", "ZIP", "NONE", "MATTE", "PRORES", "PNG10"):
             prefs.cache_format = fmt
             config, command, sequences = addon.prepare_analysis(context, node, prefs, root)
             assert config["native_formats"] and not config["native_attention"]
             assert not any(arg.startswith("--mps") or arg.endswith("fit_bake.py") for arg in command)
-            assert ("--exr_compression" in command) == (fmt == "NONE")
+            assert ("--exr_compression" in command) == (fmt in ("NONE", "PIZ"))
+            if fmt in ("NONE", "PIZ"):
+                assert command[command.index("--exr_compression") + 1] == fmt.lower()
             assert ("--png_rgb_bits" in command) == (fmt == "PNG10")
             if fmt == "PNG10":
                 assert command[command.index("--png_rgb_bits") + 1] == "10"
-            expected = "png" if fmt in ("PNG", "PNG10") else "exr"
+            assert command[command.index("--outputs") + 1] == ("alpha" if fmt == "MATTE" else "cutout")
+            assert len(sequences) == (1 if fmt == "MATTE" else 2)
+            expected = "png" if fmt in ("MATTE", "PNG10") else "exr"
+            assert ("--cutout_linear" in command) == (fmt == "PRORES")
+            if fmt == "PRORES":
+                assert command[command.index("--output_format") + 1] == "video"
+                assert sequences[0].extension == ".mov" and sequences[0].folder == root / "result"
+                continue
             assert command[command.index("--output_format") + 1] == expected
             assert sequences[0].extension == "." + expected
         prefs.keep_model_loaded = True
@@ -139,13 +203,34 @@ def check_targets(addon, root):
             assert command[command.index("--hann_chunk") + 1] == str(frames)
             assert command[command.index("--hann_stride") + 1] == str(stride)
             assert "--low_vram" in command
+        assert "--model_scale" not in command
+        assert command[command.index("--carry_hint_quality") + 1] == "0.95"
+        node.temporal = "4"
+        node.resolution_percent = 50
+        node.carry_confidence = 0.75
+        for overlap, stride in ((0, 4), (25, 3), (75, 1), (100, 1)):
+            node.overlap = overlap
+            _, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert command[command.index("--model_scale") + 1] == "0.5"
+            assert command[command.index("--hann_stride") + 1] == str(stride)
+            assert command[command.index("--carry_hint_quality") + 1] == "0.75"
+        node.carry_hint = False
         node.temporal = "AUTO"
         _, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert "--no_carry_hint" in command and "--carry_hint_quality" not in command
         assert not {"--hann_chunk", "--hann_stride", "--low_vram"}.intersection(command)
         node.temporal = "1"
         for previous in (root / "backend-5ea6b5377527171eef36712b06154eeae2da509c", root / "ck"):
             with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
                 assert addon.setup_ui.update_available()
+                node.resolution_percent = 50
+                try:
+                    addon.prepare_analysis(context, node, prefs, root)
+                except ValueError as error:
+                    assert "Analysis Resolution" in str(error)
+                else:
+                    raise AssertionError("Outdated backend accepted reduced resolution")
+                node.resolution_percent = 100
                 config, command, _ = addon.prepare_analysis(context, node, prefs, root)
                 assert "session" not in config and not config.get("native_formats")
                 assert any(arg.endswith("fit_bake.py") for arg in command)
@@ -160,6 +245,17 @@ def check_targets(addon, root):
         prefs.mps_optimized = True
         config, command, _ = addon.prepare_analysis(context, node, prefs, root)
         assert config["mps_optimized"] and "--mps_fp16" in command
+        batch = "--low_vram_swin_window_batch"
+        assert command[command.index(batch) + 1] == "4"
+        prefs.default_larger_batches = False
+        small, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert command[command.index(batch) + 1] == "1"
+        assert addon.analysis_cost(node, scene, prefs, 5, small)[1] != addon.analysis_cost(node, scene, prefs, 5, config)[1]
+        prefs.default_larger_batches = True
+        node.temporal = "AUTO"
+        automatic, command, _ = addon.prepare_analysis(context, node, prefs, root)
+        assert not automatic["larger_batches"] and batch not in command
+        node.temporal = "1"
         assert "--mps_bf16" not in command and "--mps_fast_reconstruction" not in command
         prefs.keep_model_loaded = True
         prefs.cache_format = "PNG10"

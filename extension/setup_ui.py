@@ -51,12 +51,19 @@ def runtime_root(create=False):
         return path
     folder = target.folder
     # Virtual environments can contain absolute paths. Reuse an existing install in place.
-    legacy_id = ADDON_ID.rpartition(".")[0] + ".corridorkey_mps_compositor"
+    repository, _, package = ADDON_ID.rpartition(".")
     path = bpy.utils.extension_path_user(ADDON_ID, path=folder)
     if path and not Path(path).exists():
-        legacy = bpy.utils.extension_path_user(legacy_id, path=folder)
-        if legacy and installer.installed_paths(Path(legacy), runtime_target.TARGET):
-            return Path(legacy)
+        # Install from Disk uses user_default. Keep the original environment in
+        # place when switching to a remote repository, including pre-0.6.7 installs.
+        legacy = "corridorkey_mps_compositor"
+        candidates = [f"{repository}.{legacy}"]
+        if repository != "bl_ext.user_default":
+            candidates.extend((f"bl_ext.user_default.{package}", f"bl_ext.user_default.{legacy}"))
+        for candidate in candidates:
+            previous = bpy.utils.extension_path_user(candidate, path=folder)
+            if previous and installer.installed_paths(Path(previous), target):
+                return Path(previous)
     if create:
         path = bpy.utils.extension_path_user(ADDON_ID, path=folder, create=True)
     if not path:
@@ -108,7 +115,7 @@ def analysis_paths(prefs):
         raise ValueError(UNSUPPORTED)
     if prefs.runtime_python or prefs.runtime_checkout:
         if not prefs.runtime_python or not prefs.runtime_checkout:
-            raise ValueError(f"Set both Advanced {BACKEND_NAME} paths or clear both to use automatic setup.")
+            raise ValueError(f"Set both {BACKEND_NAME} paths under Custom Paths or clear both to use automatic setup.")
         python = Path(bpy.path.abspath(prefs.runtime_python)).expanduser().absolute()
         checkout = Path(bpy.path.abspath(prefs.runtime_checkout)).expanduser().resolve()
         ffmpeg = "ffmpeg"
@@ -319,35 +326,48 @@ def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
     elif paths is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
         if update_available(paths):
+            revision = paths[1].name.removeprefix("backend-")
+            if revision in installer.PREVIOUS_BACKENDS:
+                count = installer.PREVIOUS_BACKENDS.index(revision) + 1
+                message = "1 backend update behind" if count == 1 else f"{count} backend updates behind"
+            else:
+                message = "Backend update available"
+            layout.label(text=message, icon="INFO")
             row = layout.row()
-            row.enabled = not busy
-            row.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
+            update = row.row()
+            update.enabled = not busy
+            update.operator(CorridorKeySetup.bl_idname, text=f"Update {BACKEND_NAME} Backend", icon="IMPORT")
+            row.operator("wm.url_open", text="View Changes", icon="URL").url = (
+                "https://github.com/31samu/CorridorKey2.0/commits/mps-optimized/"
+            )
         if prefs.runtime_python or prefs.runtime_checkout or prefs.runtime_ffmpeg:
-            layout.label(text="Advanced paths override automatic setup.")
+            layout.label(text="Custom paths override automatic setup.")
     elif not (prefs.runtime_python and prefs.runtime_checkout):
         row = layout.row()
         row.enabled = not busy
         row.operator(CorridorKeySetup.bl_idname)
-    layout.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
+    links = layout.row()
+    links.operator("wm.url_open", text="Model License", icon="URL").url = MODEL_LICENSE
     try:
         root = runtime_root()
         if root.is_dir():
-            layout.operator("wm.path_open", text="Open Downloaded Runtime Folder", icon="FILE_FOLDER").filepath = str(root)
+            links.operator("wm.path_open", text="Open Runtime Folder", icon="FILE_FOLDER").filepath = str(root)
     except OSError:
         pass
 
 
 def draw_native_attention(layout, prefs, paths=_UNSET, *, busy=False):
-    layout.prop(prefs, "native_attention")
+    row = layout.row(align=True)
+    row.prop(prefs, "native_attention")
     if paths is _UNSET:
         paths = managed_paths()
     if paths is None or prefs.runtime_python or prefs.runtime_checkout:
         return
     installed = setup_macos.native_attention_installed(paths[1])
-    row = layout.row()
-    row.enabled = active_setup is None and not busy
+    button = row.row()
+    button.enabled = active_setup is None and not busy
     text = "Rebuild Native Attention" if installed else "Build Native Attention"
-    row.operator(CorridorKeySetup.bl_idname, text=text).build_native = True
+    button.operator(CorridorKeySetup.bl_idname, text=text).build_native = True
     if not installed:
         layout.label(text="Faster MPS and lower peak memory. Needs macOS 15+ and Command Line Tools.")
 

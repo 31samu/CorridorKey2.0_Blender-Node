@@ -62,8 +62,8 @@ def run_job(directory, argv, strip):
         config = json.loads((directory / "bake.json").read_text())
         fmt = config["cache_format"]
         geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
-        extension = "png" if fmt in ("PNG", "PNG10") else "exr"
-        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], False)
+        extension = "png" if fmt in ("PNG10", "MATTE", "PRORES") else "exr"
+        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], False, argv)
 
 
 def main():

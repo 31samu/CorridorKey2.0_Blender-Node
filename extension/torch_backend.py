@@ -7,10 +7,11 @@ import re
 import shutil
 
 from . import runtime_target
+from .node_tree import window_stride
 from .runtime_target import BACKEND_NAME
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND, OutputSequence
 
-PNG_FORMATS = ("PNG", "PNG10")
+PNG_FORMATS = ("PNG", "PNG10", "MATTE")
 LINEAR_COLOR_SPACE = "Linear Rec.709"
 PROGRESS_LINE = re.compile(rb"^ +window (\d+)/(\d+) \[", re.MULTILINE)
 
@@ -31,25 +32,42 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     cache_format = config["cache_format"]
     native = config.get("native_formats", False)
     writer_format = cache_format if native else "ZIP"
-    extension = "png" if writer_format in PNG_FORMATS else "exr"
+    strip = config["context"] == "strip"
+    if native and strip and cache_format == "PRORES":
+        # Undo per-frame rotations before the single lossy encode.
+        writer_format = "PNG"
+    if writer_format == "PRORES":
+        output_format = "video"
+    else:
+        output_format = "png" if writer_format in PNG_FORMATS else "exr"
     command = [
         str(checkout / "infer.py"),
         "--input", config["destination"], "--output_dir", str(output),
-        "--output_format", extension, "--outputs", "cutout",
+        "--output_format", output_format, "--outputs", "alpha" if cache_format == "MATTE" else "cutout",
         "--exr_dtype", "float" if cache_format in PNG_FORMATS else config["exr_dtype"],
         "--despill_strength", str(config["despill_strength"]),
         "--frame_dir_linear", "--frame_dir_fps", str(fps),
         "--ffmpeg_bin", str(ffmpeg), "--temp_dir", str(output.parent / "scratch"),
     ]
+    if config["model_scale"] != 1:
+        command.extend(("--model_scale", str(config["model_scale"])))
+    if not config["carry_hint"]:
+        command.append("--no_carry_hint")
+    else:
+        command.extend(("--carry_hint_quality", str(round(config["carry_confidence"], 7))))
+    if writer_format == "PRORES":
+        command.append("--cutout_linear")
     if writer_format == "PNG10":
         command.extend(("--png_rgb_bits", "10"))
     if writer_format == "NONE":
         command.extend(("--exr_compression", "none"))
+    elif writer_format == "PIZ":
+        command.extend(("--exr_compression", "piz"))
     if runtime_target.is_mps() and config.get("mps_optimized"):
         command.append("--mps_fp16")  # Includes fast loading and fast reconstruction.
     if (temporal := config["time_awareness"]) != "AUTO":
         frames = int(temporal)
-        command.extend(("--hann_chunk", str(frames), "--hann_stride", str(max(1, frames // 2)), "--low_vram"))
+        command.extend(("--hann_chunk", str(frames), "--hann_stride", str(window_stride(frames, config["overlap"])), "--low_vram"))
         if runtime_target.is_mps():
             query_tokens, swin_batch, mlp_tokens = (512, 4, 16384) if config["larger_batches"] else (128, 1, 4096)
             # A manual window bypasses upstream's automatic Metal batch limits.
@@ -65,7 +83,6 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if "session" in config:
         return command
     command = [str(python), "-E", "-s", "-X", "utf8", "-u", *command]
-    strip = config["context"] == "strip"
     if strip or writer_format != cache_format:
         geometry = str(Path(config["destination"]) / "geometry.json") if strip else "-"
         return [
@@ -76,9 +93,14 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
 
 
 def output_sequences(output, cache_format="ZIP"):
+    if cache_format == "MATTE":
+        return (OutputSequence(KEYED_FRAMES, output / "baked-input_alpha_png", ".png", "NONE", "Non-Color"),)
     # Two Blender data-blocks read the same RGBA pixels with different alpha handling.
-    ext = "png" if cache_format in PNG_FORMATS else "exr"
-    folder = output / f"baked-input_cutout_{ext}"
+    if cache_format == "PRORES":
+        ext, folder = "mov", output
+    else:
+        ext = "png" if cache_format in PNG_FORMATS else "exr"
+        folder = output / f"baked-input_cutout_{ext}"
     return (
         OutputSequence(KEYED_FRAMES, folder, f".{ext}", "STRAIGHT", LINEAR_COLOR_SPACE),
         OutputSequence(RAW_FOREGROUND, folder, f".{ext}", "NONE", LINEAR_COLOR_SPACE),

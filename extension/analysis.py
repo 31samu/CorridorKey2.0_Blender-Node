@@ -9,11 +9,11 @@ import time
 from pathlib import Path
 
 
-def cache_estimate(frames, width, height, hint_frames, *, exr_dtype="half"):
+def cache_estimate(frames, width, height, hint_frames, *, exr_dtype="half", matte_only=False):
     """Uncompressed plate, hint and output bytes. Scratch and compression vary."""
     pixels = width * height
-    # RGB float input and one RGBA output shared by the image and foreground.
-    frame_bytes = pixels * (12 + 4 * (2 if exr_dtype == "half" else 4))
+    output_bytes = 2 if matte_only else 4 * (2 if exr_dtype == "half" else 4)
+    frame_bytes = pixels * (12 + output_bytes)
     return frames * frame_bytes + hint_frames * 6 * pixels
 
 
@@ -25,11 +25,12 @@ def contains_only_cache_files(directory):
     """Refuse recursive deletion if someone stored other files in the job."""
     metadata = {
         "analysis.log", "bake.json", "matte-hint.png", "baked-input/geometry.json",
-        "result/settings.json", "result/baked-input_settings.txt",
+        "result/baked-input_cutout.mov", "result/settings.json", "result/baked-input_settings.txt",
     }
     frames = re.compile(
         r"(?:baked-input/[0-9]+\.(?:exr|png)|matte-hints/[0-9]+\.png|"
         r"result/(?:cutout|fg|raw_fg)/[0-9]+\.png|"
+        r"result/baked-input_alpha_png/alpha_[0-9]+\.png|"
         r"result/baked-input_cutout_png/cutout_[0-9]+\.png|"
         r"result/baked-input_(cutout|fg)_exr/\1_[0-9]+\.exr)"
     )

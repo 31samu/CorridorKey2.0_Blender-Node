@@ -5,8 +5,9 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import AddonPreferences, Operator
 
-from . import jobs, model_session, runtime_target, setup_ui, torch_backend
+from . import jobs, model_session, runtime_target, setup_ui
 from .node_tree import (
+    CARRY_CONFIDENCE, CARRY_HINT, OVERLAP, RESOLUTION, resolution_preset,
     ALL_FRAMES, DEFAULT_DESPILL, DEFAULT_HINT_CONFIDENCE, DESPILL_SCREEN, DESPILL_STRENGTH,
     FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, SCREEN_DIRECTIONS, TIME_AWARENESS_ITEMS, WINDOW_SIZE,
 )
@@ -96,19 +97,27 @@ class CorridorKeyPreferences(AddonPreferences):
     )
     default_expand_outputs: BoolProperty(name="Expand Additional Outputs", default=False)
     default_expand_hint: BoolProperty(name="Expand Alpha Hint Settings", default=False)
-    show_advanced: BoolProperty(name="Advanced", default=False)
+    default_expand_overlap: BoolProperty(name="Expand Overlap", default=False)
+    show_cache_cleanup: BoolProperty(name="Cache", default=False)
+    show_advanced: BoolProperty(name="Performance", default=False)
     show_custom_paths: BoolProperty(name="Custom Paths", default=False)
     cache_format: EnumProperty(
         name="Cache Format",
         description="Output format for new bakes. Analysis always uses scene-linear EXR inputs",
         items=(
-            ("ZIP", "Compressed EXR", "Lossless ZIP compression preserves HDR colors and reduces disk use"),
-            ("NONE", "Uncompressed EXR", "Preserve HDR colors and skip compression for faster reads on fast disks"),
-            ("PNG", "PNG (16-bit)", "Linear PNG clips negative values and highlights above 1"),
+            ("PIZ", "Compressed EXR (PIZ)", "Fast lossless wavelet compression preserves HDR colors with quick writes", 6),
+            ("ZIP", "Compressed EXR (ZIP)", "Lossless ZIP compression preserves HDR colors and reduces disk use", 0),
+            ("NONE", "Uncompressed EXR", "Preserve HDR colors and skip compression for faster reads on fast disks", 1),
+            # Value 2 belonged to the retired full RGB PNG mode.
             ("PNG10", "Compact PNG (10-bit RGB, 16-bit Alpha)",
-             "Reduce RGB to 1,024 levels in a 16-bit linear PNG while preserving full alpha precision"),
+             "Reduce RGB to 1,024 levels in a 16-bit linear PNG while preserving full alpha precision", 3),
+            ("PRORES", "ProRes 4444 (MOV)",
+             "One lossy SDR movie with alpha. Clips RGB to 0–1 before live despill and can slow scrubbing", 5),
+            ("MATTE", "Matte Only (16-bit PNG)",
+             "Cache only alpha. Image uses the original input with live despill. Raw Foreground passes through the input", 4),
         ),
-        default="ZIP",
+        default="PIZ",
+        get_transform=lambda self, value, is_set: 6 if value == 2 else value,
     )
     exr_dtype: EnumProperty(
         name="EXR Precision",
@@ -122,10 +131,16 @@ class CorridorKeyPreferences(AddonPreferences):
     default_temporal: EnumProperty(
         name="Time Awareness", items=TIME_AWARENESS_ITEMS, default="1",
     )
+    default_resolution_percent: IntProperty(**RESOLUTION)
+    custom_resolution: BoolProperty(options={"HIDDEN"})
+    default_resolution_preset: EnumProperty(**resolution_preset("default_resolution_percent"))
+    default_overlap: IntProperty(**OVERLAP)
+    default_carry_hint: BoolProperty(**CARRY_HINT)
+    default_carry_confidence: FloatProperty(**CARRY_CONFIDENCE)
     default_window_size: IntProperty(**WINDOW_SIZE)
     default_larger_batches: BoolProperty(
         name="Larger Batches",
-        description="Use larger internal batches for manual frame windows on new nodes",
+        description="Use larger internal batches for all manual frame windows. Turn off to reduce memory use",
         default=runtime_target.is_mps(),
     )
     default_screen: EnumProperty(
@@ -152,66 +167,84 @@ class CorridorKeyPreferences(AddonPreferences):
         busy = bool(jobs.JOBS)
         paths = setup_ui.managed_paths() if runtime_target.TARGET else None
         setup_ui.draw_setup(layout, self, paths=paths, busy=busy)
-        row = layout.row(align=True)
-        row.alignment = "LEFT"
-        row.prop(self, "show_node_defaults", emboss=False,
-                 icon="TRIA_DOWN" if self.show_node_defaults else "TRIA_RIGHT")
-        if self.show_node_defaults:
-            defaults = layout.box()
+        layout.prop(self, "show_time_estimate")
+        layout.prop(self, "show_storage_estimate")
+
+        def section(prop):
+            expanded = getattr(self, prop)
+            row = layout.row(align=True)
+            row.alignment = "LEFT"
+            row.prop(self, prop, emboss=False, icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
+            return layout.box() if expanded else None
+
+        defaults = section("show_node_defaults")
+        if defaults:
+            defaults.prop(self, "default_resolution_preset")
+            if self.default_resolution_preset == "CUSTOM":
+                defaults.prop(self, "default_resolution_percent", text="Scale", slider=True)
             defaults.prop(self, "default_temporal")
             if self.default_temporal == "CUSTOM":
                 defaults.prop(self, "default_window_size")
-            if runtime_target.is_mps():
-                batches = defaults.row()
-                batches.enabled = self.default_temporal != "AUTO"
-                batches.prop(self, "default_larger_batches")
-            defaults.prop(self, "default_screen")
             defaults.prop(self, "default_custom_range")
-            sliders = defaults.row()
-            sliders.prop(self, "default_despill_strength", slider=True)
-            sliders.prop(self, "default_hint_confidence", slider=True)
-            defaults.prop(self, "default_hint_frames")
-            panels = defaults.row()
+            for label, menu, slider in (
+                (DESPILL_SCREEN, "default_screen", "default_despill_strength"),
+                (HINT_FRAMES, "default_hint_frames", "default_hint_confidence"),
+            ):
+                row = defaults.split(factor=0.41)
+                selector = row.split(factor=0.45)
+                selector.label(text=f"{label}:")
+                selector.prop(self, menu, text="")
+                row.prop(self, slider, slider=True)
+            defaults.prop(self, "default_overlap", slider=True)
+            carry = defaults.split(factor=0.41)
+            carry.prop(self, "default_carry_hint")
+            if self.default_carry_hint:
+                carry.prop(self, "default_carry_confidence", slider=True)
+            panels = defaults.split(factor=0.37)
             panels.prop(self, "default_expand_outputs")
-            panels.prop(self, "default_expand_hint")
-        estimates = layout.row()
-        estimates.prop(self, "show_time_estimate")
-        estimates.prop(self, "show_storage_estimate")
-        layout.prop(self, "cache_format")
-        if self.cache_format in torch_backend.PNG_FORMATS:
-            layout.label(text="PNG clips colors outside the 0–1 range.", icon="ERROR")
-            if self.cache_format == "PNG10":
-                layout.label(text="10-bit RGB can show banding in dark gradients.", icon="INFO")
-        row = layout.row(align=True)
-        toggle = row.row()
-        toggle.enabled = bool(paths and setup_ui.uses_fork(self, paths[1]))
-        toggle.prop(self, "keep_model_loaded")
-        if model_session.loaded():
-            row.operator(CorridorKeyUnloadModel.bl_idname)
-        layout.operator(CorridorKeyOpenStorage.bl_idname, icon="FILE_FOLDER")
-        layout.prop(self, "discard_inputs")
-        layout.prop(self, "delete_cache_on_clear")
-        layout.prop(self, "delete_cache_on_node_delete")
+            remaining = panels.split(factor=0.61)
+            remaining.prop(self, "default_expand_hint")
+            remaining.prop(self, "default_expand_overlap")
 
-        row = layout.row(align=True)
-        row.alignment = "LEFT"
-        row.prop(self, "show_advanced", emboss=False, icon="TRIA_DOWN" if self.show_advanced else "TRIA_RIGHT")
-        if self.show_advanced:
+        cache = section("show_cache_cleanup")
+        if cache:
+            cache.prop(self, "cache_format")
+            if self.cache_format in {"PIZ", "ZIP", "NONE"}:
+                cache.prop(self, "exr_dtype")
+            elif self.cache_format == "MATTE":
+                cache.label(text="Image and Raw Foreground use input colors.", icon="INFO")
+            elif self.cache_format == "PRORES":
+                cache.label(text="Lossy SDR movie. RGB clips to 0–1 and alpha can change slightly.", icon="INFO")
+            elif self.cache_format == "PNG10":
+                cache.label(text="PNG clips colors outside the 0–1 range.", icon="ERROR")
+                cache.label(text="10-bit RGB can show banding in dark gradients.", icon="INFO")
+            cache.prop(self, "discard_inputs")
+            cache.prop(self, "delete_cache_on_clear")
+            cache.prop(self, "delete_cache_on_node_delete")
+
+        performance = section("show_advanced")
+        if performance:
+            managed = bool(paths and setup_ui.uses_fork(self, paths[1]))
+            row = performance.row(align=True)
+            toggle = row.row()
+            toggle.enabled = managed
+            toggle.prop(self, "keep_model_loaded")
+            if model_session.loaded():
+                row.operator(CorridorKeyUnloadModel.bl_idname)
             if runtime_target.is_mps():
-                if paths and setup_ui.uses_fork(self, paths[1]):
-                    layout.prop(self, "mps_optimized")
-                setup_ui.draw_native_attention(layout, self, paths=paths, busy=busy)
-            if self.cache_format not in torch_backend.PNG_FORMATS:
-                layout.prop(self, "exr_dtype")
-            custom_paths = layout.box()
-            row = custom_paths.row(align=True)
-            row.alignment = "LEFT"
-            row.prop(self, "show_custom_paths", emboss=False, icon="TRIA_DOWN" if self.show_custom_paths else "TRIA_RIGHT")
-            if self.show_custom_paths:
-                custom_paths.prop(self, "runtime_python")
-                custom_paths.prop(self, "runtime_checkout")
-                custom_paths.prop(self, "runtime_ffmpeg")
-                custom_paths.prop(self, "cache_root")
+                if managed:
+                    performance.prop(self, "mps_optimized")
+                performance.prop(self, "default_larger_batches")
+                setup_ui.draw_native_attention(performance, self, paths=paths, busy=busy)
+
+        custom_paths = section("show_custom_paths")
+        if custom_paths:
+            custom_paths.prop(self, "runtime_python")
+            custom_paths.prop(self, "runtime_checkout")
+            custom_paths.prop(self, "runtime_ffmpeg")
+            custom_paths.prop(self, "cache_root")
+
+        layout.operator(CorridorKeyOpenStorage.bl_idname, icon="FILE_FOLDER")
         layout.operator(CorridorKeyResetSettings.bl_idname, icon="LOOP_BACK")
 
 

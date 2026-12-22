@@ -22,9 +22,26 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "463ef95e8a3f22e5d4870eb4e7a4e75cd577970b"
+BACKEND_REVISION = "99bfc7172255ec4c70207b8f9e4d9d1bd3d38c18"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "504a458e64ba8594d20a86f05580ddfdaad776c8ea0dae439e79377e182360f7"
+BACKEND_HASH = "f42726a1e0c72bb57578a69adb3a825ff4f83c526aaa206ca336f5de2e60ed40"
+# Prepend the outgoing pin once per distinct backend update.
+PREVIOUS_BACKENDS = (
+    "e51434b1e6ffacc270f5c77630a2f1875ec4964c",
+    "463ef95e8a3f22e5d4870eb4e7a4e75cd577970b",
+    "eeeb131751fe4849a7b65012ae9d62cf943f41f6",
+    "453e095e0e7462d0c6c2a1d80eaca5aefe8b6dc4",
+    "5ea6b5377527171eef36712b06154eeae2da509c",
+    "94cf2e2550c464c73efd3cfa0e2e1b879d96f601",
+    "35f9f360e1e7db52a5e94f2c9f4aa218ad84b447",
+    "b77df40bb346d7fffa99eed817bf4849d1cbc44c",
+    "416c342678898110ad85882548ce77639f5060ca",
+    "4168bc213ac0ec546255decf82c0d307a7b7c898",
+    "ed2f3b3b83be2b418ae09c962f9a3202a1d94172",
+    "a2c60fa0f10e97a14b705fdae4d0c5744418c5a5",
+    "07d531d60252c963fa7c3a42c03ccfb7dd5b9da6",
+    "ccb897c703eb272212323f3d45683d577bfb2e84",
+)
 MODEL_REVISION = "cf44a8db3f024bb49fd59daa408848ccf05f7477"
 UTILS3D_REVISION = "83bfa5bda008803f6521ce9547f94023b8afeddd"
 MODEL_FILES = (

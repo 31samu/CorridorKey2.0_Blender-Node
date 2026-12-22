@@ -15,9 +15,9 @@ from bpy.types import Operator
 
 from . import analysis, cache, model_session, process_control, runtime_target, setup_runtime, setup_ui, torch_backend
 from .node_tree import (
-    ALL_FRAMES, ALPHA_HINT, ANALYSIS_BUSY_MESSAGE, HINT_CONFIDENCE, HINT_FRAMES, RUNNING_STATUS,
+    ALL_FRAMES, ALPHA_HINT, ANALYSIS_BUSY_MESSAGE, HINT_CONFIDENCE, HINT_FRAMES, OVERLAP_CONTROLS, RUNNING_STATUS,
     analysis_range, analysis_setting, find_node, get_node, image_input_link, image_is_linked,
-    node_key, remove_range_playback, scene_size, source_size, strip_compositor, sync_analysis_controls,
+    node_key, remove_range_playback, scene_size, input_size, strip_compositor, sync_analysis_controls,
     time_awareness, update_image_output,
 )
 from .runtime_target import BACKEND_NAME
@@ -75,22 +75,21 @@ def cleanup_deleted_nodes():
 
 
 
+def analysis_settings(node):
+    return (time_awareness(node), node.resolution_percent,
+            node.overlap, node.carry_hint, node.carry_confidence)
+
+
 def analysis_cost(node, scene, prefs, count, options, *, warm=False):
     strip, _ = strip_compositor(scene, node.id_data)
-    native = (0, 0)
-    if strip:
-        elements = getattr(strip, "elements", ())
-        if elements and elements[0].orig_width and elements[0].orig_height:
-            native = elements[0].orig_width, elements[0].orig_height
-        else:
-            native = scene.render.resolution_x, scene.render.resolution_y
     hints = 0
     if image_input_link(node, socket_name=ALPHA_HINT) and node.inputs[HINT_CONFIDENCE].default_value > 0:
         hints = count if node.inputs[HINT_FRAMES].default_value == ALL_FRAMES else 1
-    width, height = native if strip else source_size(node, scene)
-    precision = "half" if prefs.cache_format in torch_backend.PNG_FORMATS else prefs.exr_dtype
-    size = analysis.cache_estimate(count, width, height, hints, exr_dtype=precision)
-    key = (width, height, bool(strip), time_awareness(node), node.larger_batches, prefs.cache_format,
+    width, height = input_size(node, scene, strip)
+    precision = prefs.exr_dtype if prefs.cache_format in {"PIZ", "ZIP", "NONE"} else "half"
+    size = analysis.cache_estimate(count, width, height, hints, exr_dtype=precision,
+                                   matte_only=prefs.cache_format == "MATTE")
+    key = (width, height, bool(strip), *analysis_settings(node), options.get("larger_batches", False), prefs.cache_format,
            options.get("backend", ""), options.get("mps_optimized", False), prefs.native_attention)
     if warm:
         key = (*key, "warm")
@@ -99,7 +98,7 @@ def analysis_cost(node, scene, prefs, count, options, *, warm=False):
 
 def analysis_inputs(node, scene, config):
     """Snapshot analysis inputs, excluding live mask and despill controls."""
-    settings = (time_awareness(node), node.larger_batches)
+    settings = analysis_settings(node)
     values = tuple(node.inputs[key].default_value for key in (HINT_CONFIDENCE, HINT_FRAMES))
     links = []
     visited = set()
@@ -184,6 +183,9 @@ def bake_config(context, node, destination, bake_size):
         "source_socket": link.from_socket.identifier,
         "despill_strength": 0.0,
     }
+    for spec in OVERLAP_CONTROLS:
+        if image_input_link(node, socket_name=spec["name"]):
+            raise ValueError(f"Disconnect the {spec['name']} input and set it on the node.")
     hint = image_input_link(node, socket_name=ALPHA_HINT)
     confidence = analysis_setting(node, HINT_CONFIDENCE) if hint else 0.0
     if confidence > 0:
@@ -215,7 +217,11 @@ def bake_config(context, node, destination, bake_size):
 def inference_options(node, prefs, python, checkout):
     config = {}
     config["time_awareness"] = time_awareness(node)
-    config["larger_batches"] = runtime_target.is_mps() and node.temporal != "AUTO" and node.larger_batches
+    config["model_scale"] = node.resolution_percent / 100
+    config["overlap"] = node.overlap
+    config["carry_hint"] = node.carry_hint
+    config["carry_confidence"] = node.carry_confidence
+    config["larger_batches"] = runtime_target.is_mps() and node.temporal != "AUTO" and prefs.default_larger_batches
     config["native_attention"] = runtime_target.is_mps() and prefs.native_attention
     if setup_ui.uses_fork(prefs, checkout):
         config["backend"] = checkout.name
@@ -229,6 +235,8 @@ def inference_options(node, prefs, python, checkout):
 
 def prepare_analysis(context, node, prefs, destination):
     python, checkout, ffmpeg = setup_ui.analysis_paths(prefs)
+    if node.resolution_percent < 100 and not prefs.runtime_checkout and setup_ui.update_available((python, checkout, ffmpeg)):
+        raise ValueError(f"Update the {BACKEND_NAME} backend in preferences for Analysis Resolution below 100%.")
     torch_backend.validate_runtime(python, checkout, ffmpeg)
     render = context.scene.render
     config = bake_config(context, node, destination, scene_size(context.scene))
@@ -238,7 +246,7 @@ def prepare_analysis(context, node, prefs, destination):
         config["python"] = str(python)
     config["linear_color_space"] = torch_backend.LINEAR_COLOR_SPACE
     config["cache_format"] = prefs.cache_format
-    config["exr_dtype"] = prefs.exr_dtype
+    config["exr_dtype"] = "half" if prefs.cache_format == "PRORES" else prefs.exr_dtype
     config.update(inference_options(node, prefs, python, checkout))
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
@@ -425,12 +433,21 @@ class CorridorKeyAnalyze(Operator):
             else:
                 progress = torch_backend.read_progress(data)
                 if (progress and progress[2] == progress[3]) or self.timing.stage == 3:
-                    # Older and custom backends write EXRs before optional conversion.
+                    if self.config["cache_format"] == "PRORES":
+                        # A single movie has no per-frame files to count.
+                        self.timing.observe(3, 0, self.frame_count)
+                        self.message = "3/3 · Encoding ProRes"
+                        self.progress = None
+                        redraw_area(self.area)
+                        return
                     sequence = self.sequences[0]
+                    kind = "alpha" if self.config["cache_format"] == "MATTE" else "cutout"
+                    folder, extension = sequence.folder, sequence.extension
                     if not self.config.get("native_formats"):
-                        sequence = torch_backend.output_sequences(self.destination / "result")[0]
+                        folder = self.destination / "result" / f"baked-input_{kind}_exr"
+                        extension = ".exr"
                     while (self.exported < self.frame_count and
-                           (sequence.folder / f"cutout_{self.exported:06d}{sequence.extension}").is_file()):
+                           (folder / f"{kind}_{self.exported:06d}{extension}").is_file()):
                         self.exported += 1
                     progress = (3, "Writing frames", self.exported, self.frame_count)
                 elif not progress and self.timing.stage in (None, "loading", "preparing"):

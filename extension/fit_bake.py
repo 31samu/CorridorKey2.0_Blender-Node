@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Rotate and pad scene-linear strip frames without resampling their pixels."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -22,16 +23,18 @@ def fit_frames(folder, width, height, quarter_turns, hint=None):
         [w, h, (canvas_width - w) // 2, (canvas_height - h) // 2, turns]
         for (w, h), turns in zip(sizes, quarter_turns, strict=True)
     ]
-    for path, frame in zip(frames, geometry, strict=True):
-        fit_frame(path, canvas_width, canvas_height, frame)
-    if hint is not None:
-        if hint.is_dir():
-            mattes = [hint / path.with_suffix(".png").name for path in frames]
-            hint_frames = zip(mattes, geometry, strict=True)
-        else:
-            hint_frames = [(hint, geometry[0])]
-        for path, frame in hint_frames:
-            fit_frame(path, canvas_width, canvas_height, frame)
+    workers = min(4, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(lambda item: fit_frame(item[0], canvas_width, canvas_height, item[1]),
+                      zip(frames, geometry, strict=True)))
+        if hint is not None:
+            if hint.is_dir():
+                mattes = [hint / path.with_suffix(".png").name for path in frames]
+                hint_frames = list(zip(mattes, geometry, strict=True))
+            else:
+                hint_frames = [(hint, geometry[0])]
+            list(pool.map(lambda item: fit_frame(item[0], canvas_width, canvas_height, item[1]),
+                          hint_frames))
     (folder / "geometry.json").write_text(json.dumps(geometry))
 
 
@@ -80,27 +83,51 @@ def write_frame(path, pixels, params=()):
     temporary.replace(path)
 
 
-def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert):
+def encode_prores(folder, command):
+    # The backend CLI carries the resolved FFmpeg path and scene frame rate.
+    ffmpeg = command[command.index("--ffmpeg_bin") + 1]
+    fps = command[command.index("--frame_dir_fps") + 1]
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    pattern = str(folder).replace("%", "%%") + os.sep + "cutout_%06d.png"
+    subprocess.run([
+        ffmpeg, "-nostdin", "-loglevel", "error", "-n", "-framerate", fps,
+        "-start_number", "0", "-i", pattern,
+        "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le",
+        "-alpha_bits", "16", "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "linear", "-movflags", "+write_colr", str(folder.parent / "baked-input_cutout.mov"),
+    ], check=True, **extra)
+    for path in folder.glob("cutout_*.png"):
+        path.unlink()
+    folder.rmdir()
+
+
+def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert, command=None):
     """Restore strip orientation and convert older backends' output in one pass."""
-    folder = output / f"baked-input_cutout_{extension}"
-    paths = sorted(folder.glob(f"cutout_*.{extension}"))
+    kind = "alpha" if cache_format == "MATTE" else "cutout"
+    folder = output / f"baked-input_{kind}_{extension}"
+    paths = sorted(folder.glob(f"{kind}_*.{extension}"))
     if geometry is None:
         geometry = [None] * len(paths)
     else:
         canvas = (max(h for _, h, *_ in geometry), max(w for w, *_ in geometry))
-    png = cache_format in ("PNG", "PNG10")
-    target = output / ("baked-input_cutout_png" if png else "baked-input_cutout_exr")
+    png = cache_format in ("PNG10", "MATTE", "PRORES")
+    target = output / f"baked-input_{kind}_png" if png else folder
     target.mkdir(exist_ok=True)
+    exr_compression = {
+        "NONE": cv2.IMWRITE_EXR_COMPRESSION_NO,
+        "PIZ": cv2.IMWRITE_EXR_COMPRESSION_PIZ,
+    }.get(cache_format, cv2.IMWRITE_EXR_COMPRESSION_ZIP)
     params = (cv2.IMWRITE_PNG_COMPRESSION, 1) if png else (
         cv2.IMWRITE_EXR_TYPE, cv2.IMWRITE_EXR_TYPE_HALF if exr_dtype == "half" else cv2.IMWRITE_EXR_TYPE_FLOAT,
-        cv2.IMWRITE_EXR_COMPRESSION,
-        cv2.IMWRITE_EXR_COMPRESSION_NO if cache_format == "NONE" else cv2.IMWRITE_EXR_COMPRESSION_ZIP,
+        cv2.IMWRITE_EXR_COMPRESSION, exr_compression,
     )
-    for path, frame in zip(paths, geometry, strict=True):
+
+    def process_one(item):
+        path, frame = item
         if frame:
             w, h, left, top, turns = frame
             if not convert and not turns and (h, w) == canvas:
-                continue
+                return
         pixels = read_frame(path)
         if pixels is None:
             raise ValueError(f"Could not read keyed frame {path.name}")
@@ -118,8 +145,14 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert)
         write_frame(dest, pixels, params)
         if dest != path:
             path.unlink()
+
+    workers = min(4, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(process_one, zip(paths, geometry, strict=True)))
     if target != folder:
         folder.rmdir()
+    if cache_format == "PRORES":
+        encode_prores(target, command)
 
 
 if __name__ == "__main__":
@@ -129,8 +162,9 @@ if __name__ == "__main__":
         command = sys.argv[7:]
         extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         subprocess.run(command, check=True, **extra)
-        extension = "png" if writer_format in ("PNG", "PNG10") else "exr"
-        finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, writer_format != cache_format)
+        extension = "png" if writer_format in ("PNG", "PNG10", "MATTE") else "exr"
+        convert = writer_format == "ZIP" and cache_format != "ZIP"
+        finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, convert, command)
     else:
         fit_frames(
             Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), json.load(sys.stdin),

@@ -1,8 +1,61 @@
 # CorridorKey performance
 
-**PyTorch 0.8.2 analyzed 16 frames at 720p in 27.72 s with native MPSGraph and 32.61 s with PyTorch attention.** The [Blender benchmark](#standard-blender-benchmark) includes input baking, model loading, inference, export and result loading on a 16 GB Apple M1 Pro.
+> [!NOTE]
+> This is SLOP documentation, feel free to parse but be prepared!
 
-[0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
+**PyTorch 0.9.22 analyzed 16 frames at 720p in 19.88 s with native MPSGraph and 22.45 s with PyTorch attention (PIZ EXR).** The [Blender benchmark](#standard-blender-benchmark) includes input baking, model loading, inference, export and result loading on a 16 GB Apple M1 Pro.
+
+[0.9.22 benchmark](#bundled-benchmark-in-0922) · [0.9.1 benchmark](#bundled-benchmark-in-091) · [0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
+
+## Bundled benchmark in 0.9.22
+
+The [benchmark kit](benchmark/README.md) switched to PIZ half-float EXRs (the new default) and added a single 2-frame 4K check scaled from *Tears of Steel* shot 07_3b. Both attention modes ran back to back (`Run.command both`) on the same 16 GB M1 Pro with backend `99bfc71` (Swin Metal gather/scatter and rearrangement kernels, unshifted padded Swin routing, C-RADIO FP16 with native SDPA and cached positional embeddings, banded 4K `PatchifyConv`, unchunked native full spatial attention, 4-worker EXR writes and PIZ compression).
+
+### 720p (16 frames, frames 17–32)
+
+| Attention | Three Analyze times (s) | Median Analyze | Per frame | Median startup | Median processing and export | Median peak backend memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native MPSGraph | 21.458, 19.877, 19.621 | **19.877 s** | 1.242 s | 1.629 s | 16.494 s | 3.555 GiB |
+| PyTorch | 22.447, 22.296, 22.526 | **22.447 s** | 1.403 s | 1.255 s | 19.501 s | 3.566 GiB |
+
+Compared with 0.9.1 (`e51434b`, ZIP, PyTorch attention at 29.507 s), median 720p Analyze with PyTorch attention dropped by **7.06 s (-23.9%)**.
+
+### 4K check (2 frames, frames 17–18 scaled to 3840 × 2160)
+
+| Attention | Analyze (2 frames) | Per frame | Startup | Processing and export | Peak backend memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native MPSGraph | **31.031 s** | 15.515 s | 1.476 s | 27.615 s | 9.534 GiB |
+| PyTorch | 71.420 s | 35.710 s | 1.392 s | 67.843 s | 15.493 GiB |
+
+Both tests used Blender 5.3.0, macOS 27.2.1, PyTorch 2.9.1, extension 0.9.22, backend `99bfc71`, optimized FP16, Larger Batches, Single Frame, 0.5 live despill and PIZ half-float EXRs with fresh workers per bake. The 720p rows exclude one warm-up run per attention mode; the 4K rows are one timed run after the 720p runs.
+
+## Bundled benchmark in 0.9.1
+
+The [benchmark kit](benchmark/README.md) includes *Tears of Steel* shot 07_3b. The same 16 GB M1 Pro ran the bundled clip first and the earlier Pexels clip second. Each test used a fresh worker per bake, one excluded warm-up and three timed runs. The 0.47 s difference between medians was smaller than the variation within either set of runs.
+
+| Clip | Three Analyze times (s) | Median Analyze | Median startup | Median processing and export | Median peak backend memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Tears of Steel 07_3b | 30.341, 29.507, 29.299 | 29.507 s | 1.670 s | 26.052 s | 3.494 GiB |
+| Pexels pink outfit | 30.145, 29.972, 29.297 | 29.972 s | 1.615 s | 26.114 s | 3.494 GiB |
+
+Both tests used Blender 5.3.0, backend `e51434b`, identical model files, PyTorch attention, optimized FP16, Larger Batches and Single Frame at 1280 × 720, frames 17–32. Analyze includes Blender input baking and result loading. Some model loading overlaps processing. Use the same clip for device comparisons.
+
+## Stage 2 batch size with 0.9.1 on MPS
+
+**Keep Stage 2 at one frame on the 16 GB M1 Pro.** It had the lowest median Stage 2 and export time at both resolutions. At full resolution, four frames raised median peak memory by 2.62 GiB. All 288 timed EXRs matched their respective frame in the first batch-1 run at the same resolution by SHA-256.
+
+| Analysis resolution | Batch | Stage 2 and export, three runs (s) | Median (s) | Median backend (s) | Median peak (GiB) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 100% | 1 | 14.014, 13.385, 14.028 | 14.014 | 29.54 | 3.495 |
+| 100% | 2 | 14.905, 14.154, 14.589 | 14.589 | 31.11 | 3.946 |
+| 100% | 4 | 16.182, 14.504, 14.539 | 14.539 | 29.84 | 6.117 |
+| 50% | 1 | 7.518, 7.209, 7.255 | 7.255 | 17.71 | 3.407 |
+| 50% | 2 | 7.640, 7.551, 7.428 | 7.551 | 17.89 | 3.396 |
+| 50% | 4 | 8.426, 7.798, 7.783 | 7.798 | 19.68 | 3.406 |
+
+Apple M1 Pro, macOS 27.2.1, PyTorch 2.9.1, backend `e51434b`, optimized FP16, PyTorch attention, Larger Batches, Single Frame (window and stride 1), low VRAM, no hints or backend despill. The CLI read the same 16 Blender-baked linear frames from `pink-outfit-720p.mp4` (17–32, 25 fps). Model inputs were padded to 1280 × 768 or 640 × 384. Both scales produced 1280 × 720 ZIP half-float RGBA EXRs.
+
+Each trial used a fresh process with `MallocLargeCache=0`. After one excluded batch-1 warm-up per resolution, batch order rotated through 1/2/4, 2/4/1 and 4/1/2, alternating resolution within each pair. The Stage 2 timer ran from an MPS synchronization before phase 2 setup through export, cleanup and final synchronization. macOS `/usr/bin/time -l` measured process launch through exit and peak process footprint. Timings exclude Blender baking and result loading. These results cover one clip and GPU with native MPSGraph disabled.
 
 ## Public beta 0.9.0
 
@@ -164,7 +217,7 @@ In 0.7.12, motion processing starts while the stage weights load. The preparatio
 
 Blender 5.3.0 · Apple M1 Pro · 16 GB unified memory · 16 frames at 25 fps
 
-Times are **medians of three timed bakes** after one warm-up. Versions 0.7.11, 0.7.12 and 0.8.2 used fresh workers with Keep Model Loaded off. [Model reuse](#mps-version-comparison) was tested separately. [Release settings](#release-settings)
+Times are **medians of three timed bakes** after one warm-up. Versions 0.7.11 onward used fresh workers with Keep Model Loaded off. [Model reuse](#mps-version-comparison) was tested separately. [Release settings](#release-settings)
 
 - **Analyze** includes baking in Blender, running the backend and loading results.
 - **Backend** measures the part of Analyze from worker launch to exit.
@@ -173,11 +226,17 @@ Times are **medians of three timed bakes** after one warm-up. Versions 0.7.11, 0
 ### PyTorch MPS at 1280 × 720
 
 PyTorch 2.9.1 · FP16 stages from 0.7.11 onward, BF16 in earlier versions · 1280 × 768 padded canvas · Single Frame unless specified
+Starting with 0.9.22 the bench uses PIZ instead of ZIP and a Tears of Steel clip, which should still be very comparible but is open source.
 
 | Version | Settings | Analyze | Per frame | Backend | Peak |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 0.8.2 | Larger Batches, Fast Stage 2, Native MPSGraph | **27.72 s** | 1.73 s | 25.98 s | 3.49 GiB |
-| 0.8.2 | Larger Batches, Fast Stage 2, PyTorch attention | **32.61 s** | 2.04 s | 30.56 s | 3.50 GiB |
+| 0.9.22 | Larger Batches, Fast Stage 2, Native MPSGraph | **19.88 s** | 1.24 s | 18.29 s | 3.56 GiB |
+| 0.9.22 | Larger Batches, Fast Stage 2, PyTorch attention | **22.45 s** | 1.40 s | 20.90 s | 3.58 GiB |
+| 0.9.0 | Larger Batches, Fast Stage 2, Native MPSGraph | 26.37 s | 1.65 s | 24.42 s | 3.50 GiB |
+| 0.8.13 | Larger Batches, Fast Stage 2, Native MPSGraph | 23.90 s | 1.49 s | 22.35 s | 3.48 GiB |
+| 0.8.13 | Larger Batches, Fast Stage 2, PyTorch attention | 27.87 s | 1.74 s | 26.26 s | 3.49 GiB |
+| 0.8.2 | Larger Batches, Fast Stage 2, Native MPSGraph | 27.72 s | 1.73 s | 25.98 s | 3.49 GiB |
+| 0.8.2 | Larger Batches, Fast Stage 2, PyTorch attention | 32.61 s | 2.04 s | 30.56 s | 3.50 GiB |
 | 0.7.12 | Larger Batches, Fast Stage 2, Native MPSGraph | 28.80 s | 1.80 s | 26.36 s | 5.70 GiB |
 | 0.7.12 | Larger Batches, Fast Stage 2, PyTorch attention | 33.33 s | 2.08 s | 30.93 s | 5.80 GiB |
 | 0.7.11 | Larger Batches, Fast Stage 2, native MPSGraph | 35.64 s | 2.23 s | 33.17 s | 4.85 GiB |
@@ -261,6 +320,7 @@ The final interval fell by 31.2%. The four runs within each mode matched by SHA-
 
 | Change | Measured benefit | Trade-off |
 | --- | --- | --- |
+| [Swin Metal kernels, C-RADIO FP16, 4K PatchifyConv/attention and PIZ EXR](#bundled-benchmark-in-0922) | 720p median Analyze fell to 19.88 s (native) and 22.45 s (PyTorch, -23.9% vs 0.9.1). 3-frame native 4K fell ~27% in standalone testing; 2-frame 4K check took 31.03 s (native). | PIZ EXRs are ~6% larger on noisy 4K footage and decode ~5 ms slower per 4K frame in Blender (22 vs 17 ms). |
 | [Streaming weights and background loading](#mps-startup-in-0712) | Median model loading fell from 8.50 s to 4.24 s. Native Blender Analyze took 28.80 s, down from 35.64 s. | Peak backend memory with native attention rose from 4.85 to 5.70 GiB. |
 | [FP16 stages, Metal kernels and async `MPSGraph`](#mps-inference-in-0711) | Warm 16-frame 720p backend fell from 37.59 s to 20.70 s (24.74 s with native attention off). | Adds Metal shaders and async `MPSGraph` plugin; rebuild native attention once. |
 | [Window indices and FP32 projections](#what-changed-in-072) | About 7 s saved on 16 frames in Blender. | Temporary FP32 memory use depends on frame size. |
@@ -313,7 +373,7 @@ The six-frame checks used a 640 × 360 input padded to 640 × 384 with no hint. 
 
 ### Standard test for future runs
 
-1. Use source frames 17–32 of `test-footage/pink-outfit-720p.mp4`, counting the first source frame as 1. Bake in the Blender scene compositor at 1280 × 720 and 100% scale. Keep the source placement, frame rate, and render settings the same. Leave the alpha hint and garbage mask disconnected and set despill strength to 0.5.
+1. Use source frames 17–32 of the bundled [Tears of Steel shot 07_3b](benchmark/tears-of-steel-07_3b.mp4), counting the first source frame as 1. Bake in the Blender scene compositor at 1280 × 720 and 100% scale. Keep the source placement, frame rate, and render settings the same. Leave the alpha hint and garbage mask disconnected and set despill strength to 0.5.
 2. Use single-frame Stage 1 with a stride of one for the baseline. To test four-frame time awareness, repeat the run with a four-frame window and stride of two. To test native MPSGraph attention, repeat the same MPS configuration with the kernel enabled and keep the batch sizes fixed.
 3. Turn off **Keep Model Loaded** for this test. Run one warm-up and three measured bakes per configuration, with a fresh output cache for each bake. Time **Analyze** from click to result available. If measuring backend time separately, record the interval explicitly. Record the median, seconds per frame, peak backend process memory if sampled, and the Blender and backend versions.
 4. Record the padded model dimensions, precision, and output files. The stock builds write different formats and passes, so their **Analyze** times compare the full Blender workflows. For an inference-only comparison, use timings that exclude model loading and output encoding on both runs.
@@ -672,6 +732,46 @@ One ZIP EXR per frame saved 47.9% of output space. Including the 62.38 MiB input
 **Compact PNG in PyTorch 0.7.6.** On an Apple M1 Pro, the [PNG writer](https://github.com/31samu/CorridorKey2.0/commit/35f9f360e1e7db52a5e94f2c9f4aa218ad84b447) with OpenCV 4.13.0 encoded the same 16 cached MPS frames at 1280 × 720 (Single Frame, stride 1) in both modes. At compression level 1, the RGBA sequence fell from 45.72 MiB to 19.94 MiB (56.4% smaller). This comparison measures output size only. Decoded alpha matched exactly across all 16 frames. A separate linear ramp from 0 to 0.01 retained 11 RGB levels in Compact PNG versus 656 in standard PNG. Use EXR for dark gradients and HDR.
 
 </details>
+
+### Matte-only PNG, lossy EXR and alpha video
+
+On an Apple M1 Pro, I re-encoded the same 16 cached 1280 × 720 half-float MPS cutouts for every format (frames 17–32, single frame, stride 1, despill 0.5). These are output sizes only. The older comparison above used different foreground settings. The error columns compare decoded samples to the original linear half-float pixels across all frames, including transparent areas.
+
+| Format | MiB | Max alpha error | Mean absolute RGB error |
+| --- | ---: | ---: | ---: |
+| ZIP EXR | 57.13 | 0 | 0 |
+| DWAA EXR | 16.08 | 0 | 0.000313 |
+| DWAB EXR | 15.44 | 0 | 0.000313 |
+| Compact PNG | 19.91 | 0.00000763 | 0.000294 |
+| Matte Only PNG | 4.23 | 0.00000763 | No RGB |
+| ProRes 4444 MOV | 9.42 | 0.000748 | 0.000443 |
+| FFV1 MKV | 27.17 | 0.00000763 | 0.000169 |
+
+OpenEXR 3.5.2 wrote half RGBA using default compression settings. OpenCV 5.1 encoded PNG at level 1. Both video tests used FFmpeg 6.1.1 at 25 fps with linear RGBA64 input and output. PNG and video clamp RGB to 0–1, so their errors include clipping. The ProRes test used prores_ks profile 4, yuva444p10le and 16 alpha bits. Its round trip changed 3,152,768 of 14,745,600 quantized alpha samples. FFV1 with gbrap16le and both PNG variants preserved all quantized alpha samples. Blender 5.3 loaded both movies and confirmed the first-frame alpha errors. Random seeking and playback speed were not measured.
+
+DWAB saved 73% against ZIP with identical alpha on this sample. The managed MPS runtime's OpenCV 4.13.0 reported successful DWAA and DWAB writes on the first frame, but both files were unreadable by OpenCV and OpenEXR. A working writer is needed before adding either mode. Matte Only saved 93% by omitting the reconstructed foreground. Its Image output uses live input colors.
+
+### ProRes 4444 and HEVC alpha in Blender 5.3
+
+**ProRes retained transparency. Every HEVC render was fully opaque**, including a movie that decoded with alpha in Apple's AVFoundation. On this clip ProRes saved 84% of the original ZIP EXR storage. Its shuffled renders took longer than the image sequence.
+
+| Cache | MiB | Encode, 16 frames | Sequential ms/frame | Shuffled ms/frame | Blender alpha |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Original ZIP EXRs | 57.46 | Already baked | 45.9 | 34.0 | Reference |
+| ProRes 4444 | 9.42 | 186 ms | 24.2 | 62.4 | Max error 0.000748 |
+| HEVC with alpha | 1.37 | 376 ms | 27.2 | 53.4 | Opaque |
+| HEVC with alpha, all I-frames | 1.70 | 341 ms | 24.5 | 36.3 | Opaque |
+| Native Apple HEVC with alpha | 0.94 | Separate control | 19.5 | 49.4 | Opaque |
+
+Apple M1 Pro, macOS 27.2.1, Blender 5.3.0. Same 16 MPS frames as above, 1280 × 720 at 25 fps, single frame, stride 1. The reference size is the original sequence on disk. The previous table measured a fresh ZIP encode. Managed FFmpeg 7.1 received linear RGBA64 clamped to 0–1. ProRes used prores_ks profile 4, yuva444p10le and 16 alpha bits. HEVC used hevc_videotoolbox, BGRA, quality 90, alpha quality 1, hvc1, with default GOP or GOP 1. Encode times include process startup, pipe transfer, conversion and writing the MOV, taking the median of three runs after warmup. No inference or input baking was timed.
+
+A temporary Blender probe attached each movie twice to the node, using Linear Rec.709 with Straight and None alpha modes, and green despill at 0.5. Each time includes setting the frame, background Workbench rendering, compositing and writing an uncompressed float EXR. Values are medians of three per-pass medians, after a warmup frame per pass. Each pass visited all frames in order or in a fixed shuffle (NumPy seed 42). These short, warm tests include render overhead and varied between runs. They do not measure interactive FPS or long-clip seeks.
+
+Shuffled and sequential renders matched pixel for pixel. ProRes mean absolute alpha error was 0.000081. On pixels with reference alpha between 0.01 and 0.99, the average per-frame absolute RGB error in the composited output was 0.00177. The test includes SDR clipping and uses previously despilled material, so it cannot establish fidelity on raw HDR foregrounds.
+
+AVFoundation flagged both FFmpeg HEVC files as containing alpha but AVAssetReader failed to decode them. As a control, AVAssetWriter encoded the same frames from 8-bit BGRA using hevcWithAlpha at quality 0.9. AVAssetReader decoded all 16 frames with mean absolute alpha error 0.000306. Blender returned alpha 1 everywhere for this file too. [Apple explains how decoders can ignore the auxiliary layer](https://developer.apple.com/videos/play/wwdc2019/506/?time=358).
+
+The Windows FFmpeg 8.1.2 essentials archive matched the add-on's pinned SHA-256. Its executable contains prores_ks, alpha_bits and yuva444p10le. This was static inspection only. Windows encoding and Blender playback remain untested. The HEVC encoder used here depends on Apple VideoToolbox.
 
 ### MPS inference and parallel EXR writing
 
