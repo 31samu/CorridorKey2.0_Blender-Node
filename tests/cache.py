@@ -25,6 +25,8 @@ def check_cache(addon, root):
     addon.publish_sequences(node, sequences, 11, 2)
     assert not addon.cache_missing(node, 12)
 
+    # An older bake may still contain the former two-line Auto summary.
+    node.node_tree["window_summary"] = "2 frames · 512×256 · 4.0 GiB\nOverlap 1 · Carry on"
     project = str(root / "test.blend")
     name = tree.name
     bpy.ops.wm.save_as_mainfile(filepath=project)
@@ -48,12 +50,15 @@ def check_cache(addon, root):
     )
     layout = Mock()
     addon.CorridorKeyNode.draw_buttons(node, context, layout)
+    assert call(text="2 frames · 512×256 · 4.0 GiB") not in layout.label.call_args_list
+    assert call(text="Overlap 1 · Carry on") not in layout.label.call_args_list
     assert call(text="Bake files missing", icon="ERROR") in layout.label.call_args_list
     operator = SimpleNamespace(node_name=node.name, report=print)
     with patch.object(addon.cache, "bake_cache_directory") as deletion_check:
         assert addon.CorridorKeyClearBake.execute(operator, context) == {"FINISHED"}
         deletion_check.assert_not_called()
     assert not addon.has_bake(node)
+    assert "window_summary" not in node.node_tree
 
     # A matte has no second image. Clearing it must restore both color sources.
     sequences = addon.torch_backend.output_sequences(result, "MATTE")

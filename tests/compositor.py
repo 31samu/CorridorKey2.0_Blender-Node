@@ -15,6 +15,53 @@ def config_for(addon, node, root):
     return addon.bake_config(context, node, root, (16, 16))
 
 
+def check_custom_hint(addon, root):
+    from extension import hint_warning
+    from extension.jobs import CorridorKeyUseCurrentFrame
+
+    tree, source, node = new_node(addon)
+    scene = bpy.context.scene
+    scene.compositor_effects.new("Keying").node_group = tree
+    tree.links.new(source.outputs["Alpha"], node.inputs[addon.ALPHA_HINT])
+    node.inputs[addon.HINT_FRAMES].default_value = "Custom Frame"
+    node.custom_range = True
+    node.start_frame, node.bake_end = 11, 17
+    scene.frame_set(15)
+    context = SimpleNamespace(scene=scene, space_data=SimpleNamespace(edit_tree=tree, node_tree=tree))
+    op = SimpleNamespace(node_name=node.name)
+    assert CorridorKeyUseCurrentFrame.execute(op, context) == {"FINISHED"}
+    scene.frame_set(12)
+    config = config_for(addon, node, root)
+    assert (config["first"], config["last"], config["hint"]["index"]) == (11, 17, 4)
+    assert not config["hint"]["every_frame"]
+    snapshot = addon.analysis_inputs(node, scene, config)
+    node.hint_frame = 18
+    assert snapshot != addon.analysis_inputs(node, scene, config)
+    with TestCase().assertRaisesRegex(ValueError, "Hint Frame"):
+        config_for(addon, node, root)
+    node.inputs[addon.HINT_CONFIDENCE].default_value = 0
+    assert "hint" not in config_for(addon, node, root)
+    assert hint_warning(node, 11, 17) == "Hint ignored at zero confidence"
+    node.inputs[addon.HINT_CONFIDENCE].default_value = 1
+    node.hint_frame = 11
+    assert config_for(addon, node, root)["hint"]["index"] == 0
+    node.temporal = "AUTO"
+    with patch.object(addon.runtime_target, "metal_working_set_gib", return_value=8):
+        assert hint_warning(node, 11, 17) == "Hint likely affects one frame only"
+        assert not hint_warning(node, 11, 11)
+        node.inputs[addon.HINT_FRAMES].default_value = addon.ALL_FRAMES
+        assert not hint_warning(node, 11, 17)
+    node.inputs[addon.HINT_FRAMES].default_value = "Custom Frame"
+    for limit in (None, 12, 24):
+        with patch.object(addon.runtime_target, "metal_working_set_gib", return_value=limit):
+            assert not hint_warning(node, 11, 17)
+    node.temporal = "4"
+    node.carry_hint = False
+    assert hint_warning(node, 11, 17) == "Hint limited to first window"
+    node.hint_frame = 14
+    assert not hint_warning(node, 11, 17)
+
+
 def check_effects(addon, root):
     tree, _, node = new_node(addon)
     effects = bpy.context.scene.compositor_effects
@@ -172,6 +219,28 @@ def check_render(addon, root):
         assert frame.size[:] == (40, 28) and matte.size[:] == (40, 28)
 
 
+def check_hint_render(addon, root):
+    # Only the middle frame has a white hint. The timeline is offset from zero.
+    tree, _, node = new_node(addon)
+    tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    tree.links.new(node.outputs["Image"], tree.nodes.new("NodeGroupOutput").inputs["Image"])
+    bpy.context.scene.compositor_effects.new("Keying").node_group = tree
+    worker = import_module(addon.ADDON_ID + ".bake_input")
+    animated = tree.nodes.new("ShaderNodeMath")
+    for frame in (11, 12, 13):
+        animated.inputs[0].default_value = float(frame == 12)
+        animated.inputs[0].keyframe_insert("default_value", frame=frame)
+    animated.inputs[1].default_value = 0
+    tree.links.new(animated.outputs[0], node.inputs[addon.ALPHA_HINT])
+    node.inputs[addon.HINT_FRAMES].default_value = "Custom Frame"
+    node.custom_range = True
+    node.start_frame, node.hint_frame, node.bake_end = 11, 12, 13
+    custom = config_for(addon, node, root)
+    custom["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
+    worker.bake(custom)
+    assert bpy.data.images.load(custom["hint"]["path"]).pixels[0] > 0.99
+
+
 def check_strip_render(addon, root):
     tree, source, node = new_node(addon)
     # A single red corner makes both axes observable.
@@ -195,12 +264,20 @@ def check_strip_render(addon, root):
     for frame, alpha in [(1, 0.0), (2, 0.5)]:
         strip.blend_alpha = alpha
         strip.keyframe_insert("blend_alpha", frame=frame)
+        strip.transform.rotation = 0 if frame == 1 else 1.57079633
+        strip.transform.keyframe_insert("rotation", frame=frame)
+    tree.links.new(source.outputs["Alpha"], node.inputs[addon.ALPHA_HINT])
+    node.inputs[addon.HINT_FRAMES].default_value = "Custom Frame"
+    node.hint_frame = 2
     config = config_for(addon, node, root)
     config["linear_color_space"] = addon.torch_backend.LINEAR_COLOR_SPACE
     worker = import_module(addon.ADDON_ID + ".bake_input")
     config["python"] = "unused"
-    with patch.object(worker.subprocess, "run"):
+    with patch.object(worker.subprocess, "run") as fit:
         worker.bake(config)
+    assert fit.call_args.args[0][-2:] == [config["hint"]["path"], "1"]
+    assert fit.call_args.kwargs["input"] == "[0, 1]"
+    assert worker.strip_output_curves(strip)
     for index in range(2):
         plate = bpy.data.images.load(str(root / "baked-input" / f"{index:06d}.exr"))
         assert plate.pixels[0] > 0.99 and plate.pixels[-4] < 0.01

@@ -24,14 +24,20 @@ MORE_OUTPUTS = ("Matte", RAW_FOREGROUND, "Edges")
 ALPHA_HINT = "Alpha Hint"
 HINT_CONFIDENCE = "Alpha Hint Confidence"
 HINT_FRAMES = "Hint Frames"
+HINT_FRAME = dict(
+    name="Hint Frame", default=1, options=set(),
+    description="Timeline frame to sample. Right-click the node and choose Use Current Frame to capture the playhead",
+)
 DESPILL_STRENGTH = "Despill Strength"
 DESPILL_SCREEN = "Screen"
 SCREEN_DIRECTIONS = {"Green": (-0.5, 1.0, -0.5), "Blue": (-0.5, -0.5, 1.0)}
 DESPILL_DESCRIPTION = "Remove screen color from the keyed image. Adjust after analysis without rebaking"
 FIRST_FRAME = "First Frame"
 ALL_FRAMES = "All Frames"
+CUSTOM_FRAME = "Custom Frame"
 ANALYSIS_SETTINGS = "Analysis Settings"
-HINT_DESCRIPTION = "Rough alpha for Start Frame or every analyzed frame. A white overlay previews the hint."
+HINT_FRAMES_DESCRIPTION = "Sample the hint at the start, on every frame, or at a specific timeline frame"
+HINT_DESCRIPTION = "Rough alpha for the selected frame or every analyzed frame. A white overlay previews the hint."
 DEFAULT_HINT_CONFIDENCE = 0.8
 DEFAULT_DESPILL = 0.75
 TIME_AWARENESS_ITEMS = (
@@ -251,7 +257,7 @@ def add_analysis_controls(tree):
     interface = tree.interface
     for name, default, description in (
         (HINT_CONFIDENCE, DEFAULT_HINT_CONFIDENCE, "How strongly the model follows Alpha Hint during analysis"),
-        (HINT_FRAMES, None, "Sample the hint at Start Frame or at every analyzed frame"),
+        (HINT_FRAMES, None, HINT_FRAMES_DESCRIPTION),
         (DESPILL_STRENGTH, DEFAULT_DESPILL, DESPILL_DESCRIPTION),
     ):
         socket = interface.new_socket(
@@ -277,6 +283,7 @@ def add_analysis_controls(tree):
         item.name = label
     menu.inputs[FIRST_FRAME].default_value = 0.0
     menu.inputs[ALL_FRAMES].default_value = 1.0
+    add_custom_hint(tree)
     links.new(group_input.outputs[HINT_FRAMES], menu.inputs["Menu"])
     menu.inputs["Menu"].default_value = FIRST_FRAME
     interface.items_tree[HINT_FRAMES].default_value = FIRST_FRAME
@@ -285,6 +292,43 @@ def add_analysis_controls(tree):
     links.new(group_input.outputs[HINT_CONFIDENCE], settings.inputs["X"])
     links.new(menu.outputs[0], settings.inputs["Y"])
     links.new(settings.outputs[0], group_output.inputs[ANALYSIS_SETTINGS])
+
+
+def add_custom_hint(tree):
+    # Append without replacing existing menu identifiers or socket links.
+    if tree.get("custom_hint_menu") or HINT_FRAMES not in tree.interface.items_tree:
+        return
+    for menu in tree.nodes:
+        if menu.bl_idname == "GeometryNodeMenuSwitch" and FIRST_FRAME in menu.inputs:
+            if CUSTOM_FRAME not in menu.inputs:
+                menu.enum_items.new(CUSTOM_FRAME)
+                menu.inputs[CUSTOM_FRAME].default_value = 2.0
+            tree.interface.items_tree[HINT_FRAMES].description = HINT_FRAMES_DESCRIPTION
+            if ALPHA_HINT in tree.interface.items_tree:
+                tree.interface.items_tree[ALPHA_HINT].description = HINT_DESCRIPTION
+            tree["custom_hint_menu"] = True
+            return
+
+
+def sync_hint_frame(node):
+    tree = node.node_tree
+    mode = node.inputs.get(HINT_FRAMES)
+    if not mode:
+        return
+    add_custom_hint(tree)
+    name = HINT_FRAME["name"]
+    if name not in node.inputs:
+        # Capture the 0.9.25 property before its getter switches to the socket.
+        value = node.hint_frame
+        panel = tree.interface.items_tree[HINT_FRAMES].parent
+        socket = tree.interface.new_socket(name=name, in_out="INPUT", parent=panel,
+                                           socket_type="NodeSocketInt", description=HINT_FRAME["description"])
+        socket.default_value = HINT_FRAME["default"]
+        node.inputs[name].default_value = value
+        group = next(n for n in tree.nodes if n.type == "GROUP_INPUT")
+        settings = next(n for n in tree.nodes if n.label == ANALYSIS_SETTINGS)
+        tree.links.new(group.outputs[name], settings.inputs["Z"])
+    node.inputs[name].hide = node.inputs[HINT_FRAMES].default_value != CUSTOM_FRAME
 
 
 def add_live_despill(tree):

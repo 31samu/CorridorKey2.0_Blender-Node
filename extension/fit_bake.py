@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 
-def fit_frames(folder, width, height, quarter_turns, hint=None):
+def fit_frames(folder, width, height, quarter_turns, hint=None, hint_index=0):
     frames = sorted(folder.glob("*.exr"))
     sizes = [(height, width) if turns % 2 else (width, height) for turns in quarter_turns]
     canvas_width = max(w for w, _ in sizes)
@@ -32,7 +32,7 @@ def fit_frames(folder, width, height, quarter_turns, hint=None):
                 mattes = [hint / path.with_suffix(".png").name for path in frames]
                 hint_frames = list(zip(mattes, geometry, strict=True))
             else:
-                hint_frames = [(hint, geometry[0])]
+                hint_frames = [(hint, geometry[hint_index])]
             list(pool.map(lambda item: fit_frame(item[0], canvas_width, canvas_height, item[1]),
                           hint_frames))
     (folder / "geometry.json").write_text(json.dumps(geometry))
@@ -157,11 +157,12 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert,
 
 if __name__ == "__main__":
     if sys.argv[1] == "key":
-        geometry = None if sys.argv[2] == "-" else json.loads(Path(sys.argv[2]).read_text())
+        geometry_arg = sys.argv[2]
         output, writer_format, cache_format, exr_dtype = sys.argv[3:7]
         command = sys.argv[7:]
         extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         subprocess.run(command, check=True, **extra)
+        geometry = None if geometry_arg == "-" else json.loads(Path(geometry_arg).read_text())
         extension = "png" if writer_format in ("PNG", "PNG10", "MATTE") else "exr"
         convert = writer_format == "ZIP" and cache_format != "ZIP"
         finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, convert, command)
@@ -169,4 +170,5 @@ if __name__ == "__main__":
         fit_frames(
             Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), json.load(sys.stdin),
             Path(sys.argv[4]) if len(sys.argv) > 4 else None,
+            int(sys.argv[5]) if len(sys.argv) > 5 else 0,
         )

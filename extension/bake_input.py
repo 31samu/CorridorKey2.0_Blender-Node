@@ -46,6 +46,25 @@ def add_file_output(tree, directory, save_as_render, socket, item_name):
     return node, item
 
 
+def strip_output_curves(strip):
+    """Find channels for transforms and blending applied after the modifier."""
+    from bpy_extras.anim_utils import animdata_get_channelbag_for_assigned_slot
+
+    animation = strip.id_data.animation_data
+    if not animation:
+        return []
+    paths = {owner.path_from_id(name) for owner, names in (
+        (strip.transform, ("rotation", "scale_x", "scale_y", "offset_x", "offset_y")),
+        (strip.crop, ("min_x", "max_x", "min_y", "max_y")),
+        (strip, ("blend_type", "blend_alpha", "use_flip_x", "use_flip_y")),
+    ) for name in names}
+    curves = list(animation.drivers)
+    bag = animdata_get_channelbag_for_assigned_slot(animation)
+    if bag:
+        curves.extend(bag.fcurves)
+    return [curve for curve in curves if curve.data_path in paths and not curve.mute]
+
+
 def bake(config):
     # Factory startup loads add-on nodes as NodeUndefined, which outputs black.
     # Bind their saved trees without importing add-ons or running project scripts.
@@ -174,14 +193,20 @@ def bake(config):
 
     first, last = config["first"], config["last"]
     quarter_turns = []
+    output_curves = strip_output_curves(strip) if context == "strip" else []
     for index, frame in enumerate(range(first, last + 1)):
         scene.frame_set(frame)
+        write_hint = bool(hint and (hint_sequence or index == hint.get("index", 0)))
         output_path = destination / f"{index:06d}.exr"
         if context == "strip":
             # Apply right-angle rotation before inference and undo it on the cutout.
             angle = strip.transform.rotation
             turns = round(angle / (math.pi / 2))
             quarter_turns.append(turns % 4 if math.isclose(angle, turns * math.pi / 2, abs_tol=1e-5) else 0)
+            # render() re-evaluates animation after frame_set. Keep the plate
+            # and hint unrotated until fit_frames applies the sampled rotation.
+            for curve in output_curves:
+                curve.mute = True
             strip.transform.scale_x = strip.transform.scale_y = 1
             strip.transform.offset_x = strip.transform.offset_y = strip.transform.rotation = 0
             strip.crop.min_x = strip.crop.max_x = strip.crop.min_y = strip.crop.max_y = 0
@@ -192,7 +217,7 @@ def bake(config):
             strip.use_flip_x = strip.use_flip_y = False
             render.filepath = str(output_path)
             bpy.ops.render.render(write_still=True, scene=scene.name)
-            if hint and (hint_sequence or index == 0):
+            if write_hint:
                 matte_path = hint_path / f"{index:06d}.png" if hint_sequence else hint_path
                 tree.links.new(hint_value.outputs[0], image_input)
                 set_hint_format(settings)
@@ -203,9 +228,10 @@ def bake(config):
                 set_plate_format(settings, color_space)
                 tree.links.new(source, image_input)
             strip.transform.rotation = angle
+            for curve in output_curves:
+                curve.mute = False
         else:
             plate_item.name = f"{index:06d}"
-            write_hint = bool(hint and (hint_sequence or index == 0))
             if hint_output is not None:
                 hint_output.mute = not write_hint
                 if write_hint and hint_sequence:
@@ -225,8 +251,14 @@ def bake(config):
         subprocess.run([
             config["python"], "-I", "-X", "utf8", str(Path(__file__).with_name("fit_bake.py")),
             str(destination), str(render.resolution_x), str(render.resolution_y),
-            *([hint["path"]] if hint else []),
+            *([hint["path"], str(hint.get("index", 0))] if hint else []),
         ], input=json.dumps(quarter_turns), text=True, check=True, **extra)
+
+    ready = config.get("bake_ready")
+    if ready:
+        ready_path = Path(ready)
+        ready_path.parent.mkdir(parents=True, exist_ok=True)
+        ready_path.touch()
 
 
 if __name__ == "__main__":

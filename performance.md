@@ -3,9 +3,33 @@
 > [!NOTE]
 > This is SLOP documentation, feel free to parse but be prepared!
 
-**PyTorch 0.9.22 analyzed 16 frames at 720p in 19.88 s with native MPSGraph and 22.45 s with PyTorch attention (PIZ EXR).** The [Blender benchmark](#standard-blender-benchmark) includes input baking, model loading, inference, export and result loading on a 16 GB Apple M1 Pro.
+**PyTorch 0.9.24 analyzed 16 frames at 720p in 15.97 s with native MPSGraph (1.00 s/frame cold including Blender input baking, model loading, inference, export and result loading; 13.96 s processing and export, 0.87 s/frame) and 19.02 s with PyTorch attention (PIZ EXR).** The [Blender benchmark](#standard-blender-benchmark) runs on a 16 GB Apple M1 Pro.
 
-[0.9.22 benchmark](#bundled-benchmark-in-0922) · [0.9.1 benchmark](#bundled-benchmark-in-091) · [0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
+[0.9.24 benchmark](#bundled-benchmark-in-0924) · [0.9.22 benchmark](#bundled-benchmark-in-0922) · [0.9.1 benchmark](#bundled-benchmark-in-091) · [0.7.12 startup](#mps-startup-in-0712) · [0.7.11 inference](#mps-inference-in-0711) · [0.7.3 startup](#mps-startup-in-073) · [Version comparison](#mps-version-comparison) · [Time by phase](#where-mps-analysis-time-goes) · [MLX and MPS benchmarks](#standard-blender-benchmark) · [Optimization results](#optimization-results) · [Test method](#standard-test-for-future-runs) · [Experiment notes](#experiment-notes)
+
+## Bundled benchmark in 0.9.24
+
+Both attention modes ran back to back (`Run.command both`) on the same 16 GB M1 Pro with backend `e2ea236` (overlapped Blender input baking and backend model startup, vectorized half4 7×7 depthwise and RMSNorm Metal kernels, fused RMSNorm + RoPE, fused 2D CSwin and T=1 Swin3D paths, pre-transposed Metal `Downsample4`, banded FP16 overlap-add Stage 2 reconstruction, pure-FP16 MoGe and RVM with parallel foundation loading and native SDPA, in-memory feature/baton reuse, B=2 single-frame Stage 1 batching, and zero-GC weakref packed weight release).
+
+### 720p (16 frames, frames 17–32)
+
+| Attention | Three Analyze times (s) | Median Analyze | Per frame | Median startup | Median processing and export | Median peak backend memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Native MPSGraph | 16.834, 15.840, 15.968 | **15.968 s** | 0.998 s | 1.795 s | 13.955 s | 3.823 GiB |
+| PyTorch | 19.024, 18.521, 20.803 | **19.024 s** | 1.189 s | 1.647 s | 17.132 s | 3.867 GiB |
+
+Compared with 0.9.22 (`99bfc71`), median 720p Analyze dropped by **3.91 s (-19.7%)** with native MPSGraph (processing and export fell to **13.96 s** / **0.87 s/frame** and cold Analyze reached **0.998 s/frame**) and by **3.42 s (-15.2%)** with PyTorch attention. Overlapping Blender baking with backend startup accounts for ~1.55 s of the cold Analyze saving; `Median startup` includes waiting for the concurrent bake to finish.
+
+### 4K check (2 frames, frames 17–18 scaled to 3840 × 2160)
+
+| Attention | Analyze (2 frames) | Per frame | Startup | Processing and export | Peak backend memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native MPSGraph | **26.963 s** | 13.482 s | 2.090 s | 24.391 s | 7.893 GiB |
+| PyTorch | 69.518 s | 34.759 s | 1.545 s | 67.128 s | 15.600 GiB |
+
+Compared with 0.9.22 (`99bfc71`), native 4K Analyze dropped by **4.07 s (-13.1%)** and peak backend memory fell by **1.64 GiB** (from 9.534 GiB to 7.893 GiB).
+
+Both tests used Blender 5.3.0, macOS 27.2.1, PyTorch 2.9.1, extension 0.9.24, backend `e2ea236`, optimized FP16, Larger Batches, Single Frame, 0.5 live despill and PIZ half-float EXRs with fresh workers per bake. The 720p rows exclude one warm-up run per attention mode; the 4K rows are one timed run after the 720p runs.
 
 ## Bundled benchmark in 0.9.22
 
@@ -185,12 +209,14 @@ The [updated MPS backend](https://github.com/31samu/CorridorKey2.0/commit/416c34
 | 0.7.11 · Native MPSGraph | 35.17 s | 23.73 s |
 | 0.7.12 · PyTorch attention | 32.87 s | 29.54 s |
 | 0.7.12 · Native MPSGraph | 28.48 s | 24.69 s |
+| 0.9.24 · PyTorch attention | 18.99 s | 17.84 s |
+| 0.9.24 · Native MPSGraph | 15.45 s | 14.40 s |
 
 From 0.7.1 to 0.7.2, cold Analyze time fell by 7.68 s (12.8%) and repeat time fell by 7.16 s (15.2%).
 
 **Output quality in 0.7.2.** All 16 EXRs matched 0.7.1 byte for byte. The portrait, bright motion blur, four-frame and Automatic checks also matched. [See verification results](#output-verification).
 
-Each row shows one cold and repeat pair in a separate session with Single Frame, Larger Batches and fast reconstruction. Versions 0.7.11 and 0.7.12 used FP16 stages. Earlier versions used BF16. A **cold start** launches a new worker with weights already on disk. A **repeat** reuses that worker with a fresh result cache. Savings use unrounded times.
+Each row shows one cold and repeat pair in a separate session with Single Frame, Larger Batches and fast reconstruction. Versions 0.7.11 onward used FP16 stages (0.9.24 also runs frozen foundations in FP16 and uses *Tears of Steel* shot 07_3b with PIZ half-float EXRs; all 16 cold and repeat EXRs matched by SHA-256 within each pair). Earlier versions used BF16. A **cold start** launches a new worker with weights already on disk. A **repeat** reuses that worker with a fresh result cache. Savings use unrounded times.
 
 ## Where MPS analysis time goes
 
@@ -198,18 +224,18 @@ Each row shows one cold and repeat pair in a separate session with Single Frame,
 
 ### One analysis from click to result
 
-| Phase · cold / repeat | 0.7.1 | 0.7.2 | 0.7.11 · PyTorch attention | 0.7.11 · Native MPSGraph | 0.7.12 · PyTorch attention | 0.7.12 · Native MPSGraph |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Bake inputs in Blender | 1.75 s / 2.15 s | 1.51 s / 2.08 s | 1.79 s / 2.39 s | 1.73 s / 1.65 s | 1.85 s / 2.28 s | 1.61 s / 2.37 s |
-| Prepare model and inspect input | 13.10 s / 0.88 s | 12.92 s / 0.82 s | 12.09 s / 1.09 s | 11.14 s / 0.87 s | 4.19 s / 1.29 s | 3.80 s / 0.82 s |
-| Extract motion features | 1.15 s / 1.10 s | 1.31 s / 1.37 s | 1.63 s / 1.20 s | 1.36 s / 1.38 s | 1.87 s / 1.35 s | 1.82 s / 1.14 s |
-| Extract features and prepare Stage 1 | 4.02 s / 3.45 s | 3.79 s / 3.39 s | 4.29 s / 3.77 s | 3.59 s / 3.00 s | 3.77 s / 3.60 s | 3.54 s / 3.02 s |
-| Stage 1 · process temporal windows | 14.87 s / 14.46 s | 12.56 s / 11.92 s | 7.79 s / 7.69 s | 6.09 s / 5.79 s | 7.08 s / 7.01 s | 6.54 s / 6.20 s |
-| Stage 2 · refine, reconstruct and export EXRs | 25.16 s / 24.79 s | 20.25 s / 20.15 s | 13.88 s / 13.89 s | 11.02 s / 10.77 s | 13.98 s / 13.87 s | 11.02 s / 10.91 s |
-| Clean up and load results in Blender | 0.21 s / 0.24 s | 0.24 s / 0.17 s | 0.36 s / 0.24 s | 0.24 s / 0.26 s | 0.14 s / 0.12 s | 0.14 s / 0.23 s |
-| **Analyze** | 60.27 s / 47.07 s | 52.58 s / 39.91 s | 41.83 s / 30.27 s | 35.17 s / 23.73 s | 32.87 s / 29.54 s | 28.48 s / 24.69 s |
+| Phase · cold / repeat | 0.7.1 | 0.7.2 | 0.7.11 · PyTorch attention | 0.7.11 · Native MPSGraph | 0.7.12 · PyTorch attention | 0.7.12 · Native MPSGraph | 0.9.24 · PyTorch attention | 0.9.24 · Native MPSGraph |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bake inputs in Blender | 1.75 s / 2.15 s | 1.51 s / 2.08 s | 1.79 s / 2.39 s | 1.73 s / 1.65 s | 1.85 s / 2.28 s | 1.61 s / 2.37 s | 1.59 s / 1.49 s | 1.57 s / 1.51 s |
+| Prepare model and inspect input | 13.10 s / 0.88 s | 12.92 s / 0.82 s | 12.09 s / 1.09 s | 11.14 s / 0.87 s | 4.19 s / 1.29 s | 3.80 s / 0.82 s | 0.20 s / 0.30 s | 0.28 s / 0.20 s |
+| Extract motion features | 1.15 s / 1.10 s | 1.31 s / 1.37 s | 1.63 s / 1.20 s | 1.36 s / 1.38 s | 1.87 s / 1.35 s | 1.82 s / 1.14 s | shared below | shared below |
+| Extract features and prepare Stage 1 | 4.02 s / 3.45 s | 3.79 s / 3.39 s | 4.29 s / 3.77 s | 3.59 s / 3.00 s | 3.77 s / 3.60 s | 3.54 s / 3.02 s | 2.41 s / 1.89 s | 2.53 s / 1.72 s |
+| Stage 1 · process temporal windows | 14.87 s / 14.46 s | 12.56 s / 11.92 s | 7.79 s / 7.69 s | 6.09 s / 5.79 s | 7.08 s / 7.01 s | 6.54 s / 6.20 s | 3.87 s / 3.74 s | 3.35 s / 3.30 s |
+| Stage 2 · refine, reconstruct and export EXRs | 25.16 s / 24.79 s | 20.25 s / 20.15 s | 13.88 s / 13.89 s | 11.02 s / 10.77 s | 13.98 s / 13.87 s | 11.02 s / 10.91 s | 10.83 s / 10.35 s | 7.63 s / 7.58 s |
+| Clean up and load results in Blender | 0.21 s / 0.24 s | 0.24 s / 0.17 s | 0.36 s / 0.24 s | 0.24 s / 0.26 s | 0.14 s / 0.12 s | 0.14 s / 0.23 s | 0.09 s / 0.07 s | 0.10 s / 0.09 s |
+| **Analyze** | 60.27 s / 47.07 s | 52.58 s / 39.91 s | 41.83 s / 30.27 s | 35.17 s / 23.73 s | 32.87 s / 29.54 s | 28.48 s / 24.69 s | 18.99 s / 17.84 s | 15.45 s / 14.40 s |
 
-In 0.7.12, motion processing starts while the stage weights load. The preparation row ends when the motion prepass starts. Any remaining loading time overlaps the following rows.
+In 0.7.12 onward, motion processing starts while the stage weights load. In 0.9.24, cold starts also overlap backend startup with Blender input baking (so the `Prepare model and inspect input` cold cell reflects only the remaining time after baking finishes), and RVM and the frozen vision models share a single decoding pass (shown combined in `Extract features and prepare Stage 1`).
 
 **Stage 2 contributed the largest saving from 0.7.1 to 0.7.2.** On repeat it took 4.64 s less, while Stage 1 took 2.54 s less. The two stages together fell from 39.25 to 32.07 s. Stage 2 includes transfers and overlapping writes. Log polling every 50 ms makes the phase boundaries approximate. [Timing method](#measuring-model-reuse).
 
@@ -230,8 +256,10 @@ Starting with 0.9.22 the bench uses PIZ instead of ZIP and a Tears of Steel clip
 
 | Version | Settings | Analyze | Per frame | Backend | Peak |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 0.9.22 | Larger Batches, Fast Stage 2, Native MPSGraph | **19.88 s** | 1.24 s | 18.29 s | 3.56 GiB |
-| 0.9.22 | Larger Batches, Fast Stage 2, PyTorch attention | **22.45 s** | 1.40 s | 20.90 s | 3.58 GiB |
+| 0.9.24 | Larger Batches, Fast Stage 2, Native MPSGraph | **15.97 s** | 1.00 s | 15.88 s | 3.83 GiB |
+| 0.9.24 | Larger Batches, Fast Stage 2, PyTorch attention | **19.02 s** | 1.19 s | 18.93 s | 3.87 GiB |
+| 0.9.22 | Larger Batches, Fast Stage 2, Native MPSGraph | 19.88 s | 1.24 s | 18.29 s | 3.56 GiB |
+| 0.9.22 | Larger Batches, Fast Stage 2, PyTorch attention | 22.45 s | 1.40 s | 20.90 s | 3.58 GiB |
 | 0.9.0 | Larger Batches, Fast Stage 2, Native MPSGraph | 26.37 s | 1.65 s | 24.42 s | 3.50 GiB |
 | 0.8.13 | Larger Batches, Fast Stage 2, Native MPSGraph | 23.90 s | 1.49 s | 22.35 s | 3.48 GiB |
 | 0.8.13 | Larger Batches, Fast Stage 2, PyTorch attention | 27.87 s | 1.74 s | 26.26 s | 3.49 GiB |
@@ -320,6 +348,7 @@ The final interval fell by 31.2%. The four runs within each mode matched by SHA-
 
 | Change | Measured benefit | Trade-off |
 | --- | --- | --- |
+| [Overlapped bake/startup, vectorized Metal kernels, FP16 foundations, banded FP16 Stage 2 and B=2 Stage 1 batching](#bundled-benchmark-in-0924) | 720p median cold Analyze fell from 19.88 s to 15.97 s (native, -19.7%, 0.998 s/frame; repeat with Keep Model Loaded 14.40 s / 0.90 s/frame) and from 22.45 s to 19.02 s (PyTorch, -15.2%). Native 4K fell from 31.03 s to 26.96 s (-13.1%) while cutting peak memory by 1.64 GiB (9.53 to 7.89 GiB). | 720p peak backend memory rose by ~0.27 GiB (3.56 to 3.83 GiB) from in-memory feature/baton reuse and B=2 single-frame Stage 1 batching. |
 | [Swin Metal kernels, C-RADIO FP16, 4K PatchifyConv/attention and PIZ EXR](#bundled-benchmark-in-0922) | 720p median Analyze fell to 19.88 s (native) and 22.45 s (PyTorch, -23.9% vs 0.9.1). 3-frame native 4K fell ~27% in standalone testing; 2-frame 4K check took 31.03 s (native). | PIZ EXRs are ~6% larger on noisy 4K footage and decode ~5 ms slower per 4K frame in Blender (22 vs 17 ms). |
 | [Streaming weights and background loading](#mps-startup-in-0712) | Median model loading fell from 8.50 s to 4.24 s. Native Blender Analyze took 28.80 s, down from 35.64 s. | Peak backend memory with native attention rose from 4.85 to 5.70 GiB. |
 | [FP16 stages, Metal kernels and async `MPSGraph`](#mps-inference-in-0711) | Warm 16-frame 720p backend fell from 37.59 s to 20.70 s (24.74 s with native attention off). | Adds Metal shaders and async `MPSGraph` plugin; rebuild native attention once. |

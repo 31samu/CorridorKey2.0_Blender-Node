@@ -209,7 +209,7 @@ def bake_cache_directory(tree):
 
 def detach_sequences(tree):
     restore_color_sources(tree)
-    for key in ("bake_strip", "bake_offset"):
+    for key in ("bake_strip", "bake_offset", "window_summary", "window_warning"):
         if key in tree:
             del tree[key]
     for name in SEQUENCE_NODES:

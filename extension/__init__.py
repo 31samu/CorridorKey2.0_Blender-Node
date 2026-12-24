@@ -18,17 +18,43 @@ from .jobs import (
 )
 from .node_tree import (
     CARRY_CONFIDENCE, CARRY_HINT, OVERLAP, RESOLUTION, resolution_preset, OVERLAP_SETTINGS,
-    add_overlap_panel, find_node, overlap_enabled, socket_property, sync_overlap,
-    ALL_FRAMES, ANALYSIS_BUSY_MESSAGE, ANALYSIS_SETTINGS, DESPILL_SCREEN,
+    HINT_FRAME, sync_hint_frame, add_overlap_panel, find_node, overlap_enabled, socket_property, sync_overlap,
+    ALL_FRAMES, ALPHA_HINT, CUSTOM_FRAME, ANALYSIS_BUSY_MESSAGE, ANALYSIS_SETTINGS, DESPILL_SCREEN,
     DESPILL_STRENGTH, FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, INTERNAL_TREE_NAME,
     LEGACY_NODE_ID, NODE_ID, NODE_IDS, NODE_LABEL, RUNNING_STATUS, TIME_AWARENESS_ITEMS,
-    WINDOW_SIZE, add_live_despill, add_mask_preview, add_processing_sockets, analysis_range,
-    hide_internal_tree, image_is_linked, node_key, organize_sockets, source_range,
+    WINDOW_SIZE, add_live_despill, add_mask_preview, add_processing_sockets, analysis_range, time_awareness, window_stride,
+    hide_internal_tree, image_input_link, image_is_linked, node_key, organize_sockets, source_range,
     sync_analysis_controls, update_image_output,
 )
 from .sequences import KEYED_FRAMES, SEQUENCE_NODES
 
 ADDON_ID = __package__
+
+
+def hint_warning(node, first, last):
+    mode = node.inputs.get(HINT_FRAMES)
+    if not mode or not image_input_link(node, ALPHA_HINT):
+        return ""
+    if node.inputs[HINT_CONFIDENCE].default_value <= 0:
+        return "Hint ignored at zero confidence"
+    if mode.default_value == ALL_FRAMES or last <= first:
+        return ""
+    window = time_awareness(node)
+    if window == "AUTO":
+        # The pinned backend budgets at most 40% of Metal's working set.
+        # Even the smallest two-frame profile needs 2.78 GiB plus its margin.
+        limit = runtime_target.metal_working_set_gib()
+        if limit and limit * 0.40 < 2.78 * 1.1 + 0.3:
+            return "Hint likely affects one frame only"
+        return ""
+    frames = int(window)
+    if frames == 1:
+        return "Hint affects one frame only"
+    index = node.hint_frame if mode.default_value == CUSTOM_FRAME else first
+    longest = max(index - first, last - index) + 1
+    if longest > frames and (not node.carry_hint or window_stride(frames, node.overlap) == frames):
+        return "Hint limited to first window"
+    return ""
 
 
 def set_start_frame(node, _context):
@@ -52,6 +78,7 @@ def refresh_overlap():
         node = find_node(pending_overlap.pop())
         if node and node.node_tree and node.id_data.is_editable and node.node_tree.is_editable:
             hide_internal_tree(node.node_tree)
+            sync_hint_frame(node)
             add_overlap_panel(node)
             sync_overlap(node)
 
@@ -76,6 +103,7 @@ class CorridorKeyNodeBase:
     carry_confidence: FloatProperty(**socket_property(CARRY_CONFIDENCE))
     window_size: IntProperty(**WINDOW_SIZE)
     start_frame: IntProperty(name="Start Frame", default=1, update=set_start_frame)
+    hint_frame: IntProperty(**socket_property(HINT_FRAME))
     bake_end: IntProperty(name="End Frame", default=1)
     # Preserve the stored range of older nodes. New nodes use the add-on preference.
     custom_range: BoolProperty(
@@ -118,13 +146,15 @@ class CorridorKeyNodeBase:
             self.inputs[DESPILL_SCREEN].default_value = prefs.default_screen
             self.inputs[DESPILL_STRENGTH].default_value = prefs.default_despill_strength
             self.inputs[HINT_CONFIDENCE].default_value = prefs.default_hint_confidence
-            hint_frames = ALL_FRAMES if prefs.default_hint_frames == "ALL" else FIRST_FRAME
+            hint_frames = {"ALL": ALL_FRAMES, "CUSTOM": CUSTOM_FRAME}.get(prefs.default_hint_frames, FIRST_FRAME)
+        self.hint_frame = bpy.context.scene.frame_current
         self.inputs[HINT_FRAMES].default_value = hint_frames
         self.inputs[DESPILL_SCREEN].hide = True
         self.inputs[DESPILL_STRENGTH].hide = True
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.custom_range = prefs.default_custom_range if prefs else False
         self.width = 245
+        sync_hint_frame(self)
         add_overlap_panel(self)
 
     def copy(self, source_node):
@@ -162,10 +192,22 @@ class CorridorKeyNodeBase:
         if any(name not in self.node_tree.nodes for name in SEQUENCE_NODES):
             layout.label(text="Missing internal nodes. Restore a backup.", icon="ERROR")
             return
-        if cache.shared_strip_group(context.scene, self.id_data):
-            layout.label(text="Shared group. Bake fits one strip.", icon="ERROR")
         job = JOBS.get(node_key(self))
         baked = has_bake(self)
+        if baked:
+            source = self.node_tree.nodes[KEYED_FRAMES]
+            first = source.frame_start
+            last = first + source.frame_duration - 1
+        elif job:
+            first = job.start_frame
+            last = first + job.frame_count - 1
+        else:
+            first, last = analysis_range(self, context.scene)
+        hint_mode = self.inputs.get(HINT_FRAMES)
+        if not baked and not job and (warning := hint_warning(self, first, last)):
+            layout.label(text=warning, icon="INFO")
+        if cache.shared_strip_group(context.scene, self.id_data):
+            layout.label(text="Shared group. Bake fits one strip.", icon="ERROR")
         fields = layout.column()
         fields.enabled = job is None and not baked
         linked = image_is_linked(self)
@@ -179,6 +221,14 @@ class CorridorKeyNodeBase:
         temporal.prop(self, "temporal", text="")
         if self.temporal == "CUSTOM":
             fields.prop(self, "window_size")
+        if job or baked:
+            warning = self.node_tree.get("window_warning", "") if baked else ""
+            if job and job.feedback:
+                warning = job.feedback.warning
+            for line in warning.splitlines():
+                # Earlier builds saved the temporary budget warning with the bake.
+                if not baked or line not in {"One frame may exceed budget", "Memory budget below estimate"}:
+                    layout.label(text=line, icon="INFO")
         # Native socket changes have no per-node callback. Defer graph edits
         # until after Blender has finished drawing the node.
         combine = self.node_tree.nodes.get(OVERLAP_SETTINGS)
@@ -186,21 +236,15 @@ class CorridorKeyNodeBase:
         missing = not combine and OVERLAP["name"] not in self.inputs and ANALYSIS_SETTINGS in self.outputs
         stale = combine and tuple(s.is_linked for s in combine.inputs) != overlap_enabled(self)
         unhidden = not self.node_tree.name.startswith(".")
-        if (missing or stale or unhidden) and self.id_data.is_editable and self.node_tree.is_editable:
+        frame_socket = self.inputs.get(HINT_FRAME["name"])
+        old_hint = hint_mode and (not frame_socket or (
+            not frame_socket.is_linked and frame_socket.hide != (hint_mode.default_value != CUSTOM_FRAME)))
+        if (missing or stale or unhidden or old_hint) and self.id_data.is_editable and self.node_tree.is_editable:
             pending_overlap.add(node_key(self))
             if not bpy.app.timers.is_registered(refresh_overlap):
                 bpy.app.timers.register(refresh_overlap)
         frame_row = fields.split(factor=0.48)
         frame_row.prop(self, "custom_range")
-        if baked:
-            source = self.node_tree.nodes[KEYED_FRAMES]
-            first = source.frame_start
-            last = first + source.frame_duration - 1
-        elif job:
-            first = job.start_frame
-            last = first + job.frame_count - 1
-        else:
-            first, last = analysis_range(self, context.scene)
         if self.custom_range and not baked and job is None:
             row = frame_row.row(align=True)
             row.prop(self, "start_frame", text="")
@@ -209,10 +253,7 @@ class CorridorKeyNodeBase:
             frame_row.label(text=f"{first} – {last}")
         if job:
             layout.operator("node.corridorkey_pytorch_cancel", text="Cancel").node_name = self.name
-            if job.progress is None:
-                layout.label(text=job.message)
-            else:
-                layout.progress(factor=job.progress, type="BAR", text=job.message)
+            layout.progress(factor=job.progress, type="BAR", text=job.message)
             layout.label(text=job.timing.label())
         elif baked:
             if self.node_tree.get("matte_only"):
@@ -284,6 +325,15 @@ def draw_cache_folder(layout, directory):
 
 
 
+def draw_hint_menu(self, context):
+    node = getattr(context, "active_node", None)
+    if not node or node.bl_idname not in NODE_IDS or not node.node_tree:
+        return
+    mode = node.inputs.get(HINT_FRAMES)
+    if mode and mode.default_value == CUSTOM_FRAME and node_key(node) not in JOBS and not has_bake(node):
+        self.layout.operator(jobs.CorridorKeyUseCurrentFrame.bl_idname, icon="TIME").node_name = node.name
+
+
 def draw_keying_menu(self, context):
     operator = self.layout.operator("node.add_node", text=NODE_LABEL)
     operator.type = NODE_ID
@@ -308,6 +358,7 @@ def restore_node_state(_filepath):
             if node.bl_idname not in NODE_IDS or not node.node_tree or not node.node_tree.is_editable:
                 continue
             hide_internal_tree(node.node_tree)
+            sync_hint_frame(node)
             add_overlap_panel(node)
             if node.status == RUNNING_STATUS:
                 sync_analysis_controls(node.node_tree)
@@ -327,6 +378,8 @@ def register():
             bpy.utils.register_class(cls)
             registered.append(cls)
         for collection, callback in (
+            (bpy.types.STATUSBAR_HT_header, jobs.draw_analysis_status),
+            (bpy.types.NODE_MT_context_menu, draw_hint_menu),
             (bpy.types.NODE_MT_category_compositor_keying, draw_keying_menu),
             (bpy.app.handlers.load_post, restore_node_state),
             (bpy.app.handlers.depsgraph_update_pre, cache.sync_strip_bakes),
@@ -357,6 +410,8 @@ def unregister():
     model_session.unload()
     bpy.app.handlers.load_post.remove(restore_node_state)
     bpy.app.handlers.depsgraph_update_pre.remove(cache.sync_strip_bakes)
+    bpy.types.STATUSBAR_HT_header.remove(jobs.draw_analysis_status)
+    bpy.types.NODE_MT_context_menu.remove(draw_hint_menu)
     bpy.types.NODE_MT_category_compositor_keying.remove(draw_keying_menu)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

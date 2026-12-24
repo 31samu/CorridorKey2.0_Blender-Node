@@ -69,9 +69,9 @@ def cleanup(directory, *, incomplete, discard_inputs, report):
             report({"WARNING"}, f"Could not remove {path}: {error}")
 
 
-def log_tail(path):
+def log_tail(path, start=0):
     with path.open("rb") as log:
-        log.seek(max(0, log.seek(0, 2) - 16384))
+        log.seek(max(start, log.seek(0, 2) - 16384))
         return log.read()
 
 
@@ -82,8 +82,9 @@ def failure_message(log, baking):
         tail = b""
     if b"no space left" in tail or b"not enough space" in tail:
         return "Free space on the cache drive."
+    tail = tail.replace(b"inference may run out of memory.", b"")
     if b"out of memory" in tail or b"memoryerror" in tail:
-        return "Low memory. Try Single Frame."
+        return "Low memory. Lower analysis resolution."
     if b"permission denied" in tail:
         return "Check footage and cache permissions."
     if b"filenotfounderror" in tail or b"no such file" in tail:
@@ -94,6 +95,13 @@ def failure_message(log, baking):
 def duration(seconds):
     minutes, seconds = divmod(max(0, round(seconds)), 60)
     return f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+
+def overall_progress(step, current=0, total=1):
+    # Approximate work shares for baking, inference and export, independent of ETA.
+    start, end = ((0, 10), (10, 90), (90, 100))[step - 1]
+    fraction = min(1.0, max(0.0, current / max(total, 1)))
+    return (start + (end - start) * fraction) / 100
 
 
 class TimingHistory:

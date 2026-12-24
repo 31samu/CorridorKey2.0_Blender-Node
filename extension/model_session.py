@@ -53,11 +53,16 @@ def unload(*, expired=False):
 
 def _launch(python, checkout, env, directory):
     # Capture startup crashes in the launching job's log until the worker redirects fds.
+    # Strip per-job wait paths so subsequent warm requests never inherit stale files.
+    worker_env = {
+        k: v for k, v in env.items()
+        if k not in ("CORRIDORKEY_WAIT_INPUT_READY", "CORRIDORKEY_WAIT_INPUT_ABORT")
+    }
     with (directory / "analysis.log").open("ab") as log:
         return subprocess.Popen(
             [python, "-I", "-B", "-X", "utf8", "-u", str(Path(__file__).with_name("model_worker.py")), checkout],
             stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-            cwd=checkout, env=env, **process_control.launch_options(),
+            cwd=checkout, env=worker_env, **process_control.launch_options(),
         )
 
 
@@ -72,7 +77,11 @@ def submit(config, command, env, directory):
         _key = key
     if bpy.app.timers.is_registered(expire):
         bpy.app.timers.unregister(expire)
-    payload = (json.dumps([str(directory), command, config["context"] == "strip"]) + "\n").encode()
+    item = [str(directory), command, config["context"] == "strip"]
+    wait_ready = env.get("CORRIDORKEY_WAIT_INPUT_READY")
+    if wait_ready:
+        item.extend((wait_ready, env.get("CORRIDORKEY_WAIT_INPUT_ABORT")))
+    payload = (json.dumps(item) + "\n").encode()
     try:
         _process.stdin.write(payload)
         _process.stdin.flush()

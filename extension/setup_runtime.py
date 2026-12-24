@@ -22,11 +22,15 @@ else:
     from .runtime_target import TARGET, UNSUPPORTED
 
 HOSTS = {"darwin": setup_macos, "win32": setup_windows}
-BACKEND_REVISION = "99bfc7172255ec4c70207b8f9e4d9d1bd3d38c18"
+BACKEND_REVISION = "1e6695c7fed5a73ef358dc7876607ba332898d46"
 BACKEND_URL = f"https://codeload.github.com/31samu/CorridorKey2.0/tar.gz/{BACKEND_REVISION}"
-BACKEND_HASH = "f42726a1e0c72bb57578a69adb3a825ff4f83c526aaa206ca336f5de2e60ed40"
+BACKEND_HASH = "7c71a1f627dfb51454a8c69609904970f054c18c44ce339709c1412d3649d678"
 # Prepend the outgoing pin once per distinct backend update.
 PREVIOUS_BACKENDS = (
+    "02ea7cc43e418727f6a8ad00dc72ed5cdba7d2bd",
+    "2efdce3ae6a3b7ae6debf2280be8e006c32bc674",
+    "e2ea236e7786e1459ed8fe6079541b5a6d19f147",
+    "99bfc7172255ec4c70207b8f9e4d9d1bd3d38c18",
     "e51434b1e6ffacc270f5c77630a2f1875ec4964c",
     "463ef95e8a3f22e5d4870eb4e7a4e75cd577970b",
     "eeeb131751fe4849a7b65012ae9d62cf943f41f6",

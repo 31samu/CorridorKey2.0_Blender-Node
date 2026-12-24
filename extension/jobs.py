@@ -15,7 +15,7 @@ from bpy.types import Operator
 
 from . import analysis, cache, model_session, process_control, runtime_target, setup_runtime, setup_ui, torch_backend
 from .node_tree import (
-    ALL_FRAMES, ALPHA_HINT, ANALYSIS_BUSY_MESSAGE, HINT_CONFIDENCE, HINT_FRAMES, OVERLAP_CONTROLS, RUNNING_STATUS,
+    ALL_FRAMES, CUSTOM_FRAME, ALPHA_HINT, ANALYSIS_BUSY_MESSAGE, HINT_FRAME, HINT_CONFIDENCE, HINT_FRAMES, OVERLAP_CONTROLS, RUNNING_STATUS,
     analysis_range, analysis_setting, find_node, get_node, image_input_link, image_is_linked,
     node_key, remove_range_playback, scene_size, input_size, strip_compositor, sync_analysis_controls,
     time_awareness, update_image_output,
@@ -32,7 +32,40 @@ def find_scene(session_uid):
     return next((scene for scene in bpy.data.scenes if scene.session_uid == session_uid), None)
 
 
+def draw_analysis_status(self, context):
+    job = next(iter(JOBS.values()), None)
+    if job is None:
+        return
+    row = self.layout.row(align=True)
+    if job.cancelled:
+        row.label(text="CorridorKey · Cancelling…")
+        return
+
+    row.label(text=f"CorridorKey · {job.message}")
+    bar = row.row()
+    bar.ui_units_x = 6
+    percent = min(99, round(job.progress * 100)) if job.progress < 1 else 100
+    bar.progress(factor=job.progress, type="BAR", text=f"{percent}%")
+    remaining = job.timing.remaining
+    if remaining is not None and remaining >= 1:
+        row.separator(factor=0.5)
+        row.label(text=f"Stage ~{analysis.duration(remaining)} left")
+    cancel = row.operator("node.corridorkey_pytorch_cancel", text="", icon='X', emboss=False)
+    cancel.job_id = job.destination.name
+
+
+def redraw_status():
+    window_manager = getattr(bpy.context, "window_manager", None)
+    if window_manager is None:
+        return
+    for window in window_manager.windows:
+        for area in window.global_areas:
+            if area.type == "STATUSBAR":
+                area.tag_redraw()
+
+
 def redraw_area(area):
+    redraw_status()
     try:
         if area is not None:
             area.tag_redraw()
@@ -100,6 +133,8 @@ def analysis_inputs(node, scene, config):
     """Snapshot analysis inputs, excluding live mask and despill controls."""
     settings = analysis_settings(node)
     values = tuple(node.inputs[key].default_value for key in (HINT_CONFIDENCE, HINT_FRAMES))
+    if values[1] == CUSTOM_FRAME:
+        values += (node.hint_frame,)
     links = []
     visited = set()
     pending = [node.inputs["Image"], node.inputs[ALPHA_HINT]]
@@ -189,12 +224,18 @@ def bake_config(context, node, destination, bake_size):
     hint = image_input_link(node, socket_name=ALPHA_HINT)
     confidence = analysis_setting(node, HINT_CONFIDENCE) if hint else 0.0
     if confidence > 0:
-        every_frame = analysis_setting(node, HINT_FRAMES) == ALL_FRAMES
+        mode = analysis_setting(node, HINT_FRAMES)
+        every_frame = mode == ALL_FRAMES
+        if mode == CUSTOM_FRAME and image_input_link(node, HINT_FRAME["name"]):
+            raise ValueError("Disconnect Hint Frame and set it on the node.")
+        if mode == CUSTOM_FRAME and not first <= node.hint_frame <= last:
+            raise ValueError(f"Set Hint Frame inside the analysis range ({first}–{last}).")
         config["hint"] = {
             "node": hint.from_node.name,
             "socket": hint.from_socket.identifier,
             "path": str(destination / ("matte-hints" if every_frame else "matte-hint.png")),
             "every_frame": every_frame,
+            "index": node.hint_frame - first if mode == CUSTOM_FRAME else 0,
             "confidence": confidence,
         }
     strip, modifier = strip_compositor(scene, tree)
@@ -233,6 +274,33 @@ def inference_options(node, prefs, python, checkout):
     return config
 
 
+def backend_supports_wait_ready(checkout):
+    try:
+        return b"CORRIDORKEY_WAIT_INPUT_READY" in (checkout / "infer.py").read_bytes()
+    except OSError:
+        return False
+
+
+def _active_processes(job):
+    seen = []
+    for attr in ("process", "bake_process", "backend_process"):
+        proc = getattr(job, attr, None)
+        if proc is not None and proc not in seen:
+            seen.append(proc)
+    return seen
+
+
+def _signal_bake_abort(job):
+    abort = getattr(job, "bake_abort", None)
+    if abort is None:
+        return
+    try:
+        abort.parent.mkdir(parents=True, exist_ok=True)
+        abort.touch()
+    except OSError:
+        pass
+
+
 def prepare_analysis(context, node, prefs, destination):
     python, checkout, ffmpeg = setup_ui.analysis_paths(prefs)
     if node.resolution_percent < 100 and not prefs.runtime_checkout and setup_ui.update_available((python, checkout, ffmpeg)):
@@ -240,6 +308,8 @@ def prepare_analysis(context, node, prefs, destination):
     torch_backend.validate_runtime(python, checkout, ffmpeg)
     render = context.scene.render
     config = bake_config(context, node, destination, scene_size(context.scene))
+    if config.get("hint", {}).get("index") and b"--hint_frame_index" not in (checkout / "infer.py").read_bytes():
+        raise ValueError("Update the CorridorKey backend in preferences to use a custom hint frame.")
     if config["context"] == "strip":
         if not runtime_target.TARGET.supports_strips:
             raise ValueError(f"Use the scene compositor for {BACKEND_NAME} analysis.")
@@ -248,6 +318,8 @@ def prepare_analysis(context, node, prefs, destination):
     config["cache_format"] = prefs.cache_format
     config["exr_dtype"] = "half" if prefs.cache_format == "PRORES" else prefs.exr_dtype
     config.update(inference_options(node, prefs, python, checkout))
+    if backend_supports_wait_ready(checkout):
+        config["overlap_startup"] = True
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
     return config, command, torch_backend.output_sequences(output, config["cache_format"])
@@ -288,6 +360,10 @@ class CorridorKeyAnalyze(Operator):
 
         prefs = context.preferences.addons[ADDON_ID].preferences
         self.process = None
+        self.bake_process = None
+        self.backend_process = None
+        self.bake_ready = None
+        self.bake_abort = None
         self.destination = None
         self.show_time_estimate = prefs.show_time_estimate
         self.timing = analysis.Timing()
@@ -313,6 +389,7 @@ class CorridorKeyAnalyze(Operator):
             node.last_job = str(destination)
             self.scene_uid = context.scene.session_uid
             self.config = config
+            self.feedback = torch_backend.WindowFeedback(config) if config["time_awareness"] == "AUTO" else None
             self.inputs_at_start = analysis_inputs(node, context.scene, config)
             self.discard_inputs = prefs.discard_inputs
             estimate, self.timing_key = analysis_cost(
@@ -320,9 +397,14 @@ class CorridorKeyAnalyze(Operator):
             if estimate > shutil.disk_usage(destination).free:
                 self.report({"WARNING"}, "Cache estimate exceeds free space. Compression may reduce actual usage.")
             self.baking = True
-            self.progress = None
+            self.progress = 0.0
             self.message = "1/3 · Saving bake project…"
             self.snapshot = destination / "bake.blend"
+            overlap = bool(config.get("overlap_startup")) and not model_session.will_reuse(config)
+            if overlap:
+                self.bake_ready = destination / "scratch" / "bake.ready"
+                self.bake_abort = destination / "scratch" / "bake.abort"
+                config["bake_ready"] = str(self.bake_ready)
             config_path = destination / "bake.json"
             config_path.write_text(json.dumps(config))
             job = bpy.ops.wm.save_as_mainfile(
@@ -336,6 +418,22 @@ class CorridorKeyAnalyze(Operator):
                 "--python-exit-code", "1", str(self.snapshot),
                 "--python", str(Path(__file__).with_name("bake_input.py")), "--", str(config_path),
             ])
+            self.bake_process = self.process
+            if overlap:
+                self.baking = False
+                try:
+                    self.launch(self.analysis_command)
+                except BaseException:
+                    _signal_bake_abort(self)
+                    process_control.stop(self.bake_process)
+                    try:
+                        self.bake_process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise
+                self.backend_process = self.process
+                self.baking = True
+                self.process = self.bake_process
         except (OSError, RuntimeError, ValueError) as error:
             if self.runtime_lock:
                 self.runtime_lock.close()
@@ -353,6 +451,7 @@ class CorridorKeyAnalyze(Operator):
         self.window_manager = context.window_manager
         self.cancelled = False
         JOBS[self.node_key] = self
+        redraw_status()
         node.status = RUNNING_STATUS
         sync_analysis_controls(node.node_tree, running=True)
         self.timer = self.window_manager.event_timer_add(0.25, window=context.window)
@@ -361,9 +460,13 @@ class CorridorKeyAnalyze(Operator):
 
     def launch(self, command):
         env = os.environ.copy()
-        if runtime_target.is_mps() and not self.baking:
-            env["CORRIDORKEY_MPS_NATIVE_ATTENTION"] = "1" if self.native_attention else "0"
-            env.setdefault("MallocLargeCache", "0")
+        if not self.baking:
+            if runtime_target.is_mps():
+                env["CORRIDORKEY_MPS_NATIVE_ATTENTION"] = "1" if self.native_attention else "0"
+                env.setdefault("MallocLargeCache", "0")
+            if getattr(self, "bake_ready", None) is not None:
+                env["CORRIDORKEY_WAIT_INPUT_READY"] = str(self.bake_ready)
+                env["CORRIDORKEY_WAIT_INPUT_ABORT"] = str(self.bake_abort)
         if not self.baking and "session" in self.config:
             self.process, reused = model_session.submit(self.config, command, env, self.destination)
             if reused:
@@ -391,29 +494,70 @@ class CorridorKeyAnalyze(Operator):
 
     def request_cancel(self):
         self.cancelled = True
-        process_control.stop(self.process)
+        redraw_status()
+        _signal_bake_abort(self)
+        for process in _active_processes(self):
+            process_control.stop(process)
 
     def modal(self, context, event):
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
         complete = self.completion is not None and self.completion.is_file()
+        backend = getattr(self, "backend_process", None)
+        if (self.baking and backend is not None and backend.poll() is not None
+                and not complete and (self.process.poll() is None or backend.returncode != 0)):
+            # The overlapped backend exited early; stop baking and report its failure.
+            process_control.stop(self.process)
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            self.remove_snapshot()
+            self.baking = False
+            self.process = backend
+            if self.completion is not None:
+                try:
+                    return self.finish(launch_failed=True)
+                finally:
+                    model_session.finish(backend, False)
+            return self.finish()
         if self.process.poll() is None and not complete:
             self.read_progress()
             return {"PASS_THROUGH"}
         if self.baking and self.process.returncode == 0 and not self.cancelled:
             self.remove_snapshot()
             self.baking = False
-            self.progress = None
+            self.progress = analysis.overall_progress(2)
             self.message = "2/3 · Loading model…"
             self.timing.observe("loading", 0, 0)
+            if backend is not None:
+                if self.bake_ready is not None and not self.bake_ready.is_file():
+                    self.bake_ready.parent.mkdir(parents=True, exist_ok=True)
+                    self.bake_ready.touch()
+                self.process = backend
+                if backend.poll() is None and not complete:
+                    self.read_progress()
+                    redraw_area(self.area)
+                    return {"RUNNING_MODAL"}
+            else:
+                try:
+                    self.launch(self.analysis_command)
+                except OSError as error:
+                    self.record_error(error)
+                    self.report({"ERROR"}, str(error))
+                    return self.finish(launch_failed=True)
+                redraw_area(self.area)
+                return {"RUNNING_MODAL"}
+        if self.baking and backend is not None:
+            # Baking failed or was cancelled while the backend was preloading.
+            _signal_bake_abort(self)
+            process_control.stop(backend)
             try:
-                self.launch(self.analysis_command)
-            except OSError as error:
-                self.record_error(error)
-                self.report({"ERROR"}, str(error))
-                return self.finish(launch_failed=True)
-            redraw_area(self.area)
-            return {"RUNNING_MODAL"}
+                backend.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.completion is not None:
+                model_session.finish(backend, False)
         if self.completion is not None:
             prefs = context.preferences.addons[ADDON_ID].preferences
             keep = complete and not self.cancelled and prefs.keep_model_loaded
@@ -426,18 +570,26 @@ class CorridorKeyAnalyze(Operator):
 
     def read_progress(self):
         try:
-            data = analysis.log_tail(self.log)
             if self.baking:
+                data = analysis.log_tail(self.log)
                 matches = BAKE_PROGRESS.findall(data)
                 progress = (1, "Baking input", *map(int, matches[-1])) if matches else None
             else:
+                if self.feedback:
+                    previous = self.feedback.attempt_start
+                    self.feedback.update(self.log)
+                    if self.feedback.attempt_start != previous:
+                        self.exported = 0
+                        self.timing.observe("preparing", 0, 0)
+                        self.progress = analysis.overall_progress(2)
+                data = analysis.log_tail(self.log, self.feedback.attempt_start if self.feedback else 0)
                 progress = torch_backend.read_progress(data)
                 if (progress and progress[2] == progress[3]) or self.timing.stage == 3:
                     if self.config["cache_format"] == "PRORES":
                         # A single movie has no per-frame files to count.
                         self.timing.observe(3, 0, self.frame_count)
                         self.message = "3/3 · Encoding ProRes"
-                        self.progress = None
+                        self.progress = analysis.overall_progress(3)
                         redraw_area(self.area)
                         return
                     sequence = self.sequences[0]
@@ -452,12 +604,14 @@ class CorridorKeyAnalyze(Operator):
                     progress = (3, "Writing frames", self.exported, self.frame_count)
                 elif not progress and self.timing.stage in (None, "loading", "preparing"):
                     self.message = torch_backend.preparation_message(data)
+                    if self.feedback and self.feedback.attempt_start:
+                        self.message = "2/3 · Retrying with fewer frames…"
                     if self.timing.stage == "loading" and b"RVM continuous prepass:" in data:
                         self.timing.observe("preparing", 0, 0)
             if progress is not None:
                 step, label, current, total = progress
                 self.timing.observe(step, current, total)
-                self.progress = min(current / max(total, 1), 1.0)
+                self.progress = max(self.progress, analysis.overall_progress(step, current, total))
                 self.message = f"{step}/3 · {label} {current}/{total}"
             redraw_area(self.area)
         except OSError:
@@ -491,6 +645,9 @@ class CorridorKeyAnalyze(Operator):
                 return {"CANCELLED"}
             strip = scene.sequence_editor.strips[self.config["strip"]] if self.config["context"] == "strip" else None
             cache.publish_sequences(node, self.sequences, self.start_frame, self.frame_count, strip)
+            if self.feedback:
+                self.feedback.update(self.log)
+                node.node_tree["window_warning"] = self.feedback.hint_warning
             if self.show_time_estimate:
                 cache.timing_history().record(self.timing_key, self.frame_count, self.timing)
             incomplete = False
@@ -521,25 +678,29 @@ class CorridorKeyAnalyze(Operator):
 
     def cancel(self, context):
         self.request_cancel()
-        model_session.finish(self.process, False)
-        try:
-            self.process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.report({"WARNING"}, f"Worker still stopping. Check {self.destination} for leftover files.")
+        processes = _active_processes(self)
+        backend = getattr(self, "backend_process", None)
+        model_session.finish(backend or self.process, False)
+        for process in processes:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.report({"WARNING"}, f"Worker still stopping. Check {self.destination} for leftover files.")
         self.window_manager.event_timer_remove(self.timer)
         JOBS.pop(self.node_key, None)
+        redraw_status()
         if self.runtime_lock:
             # Blender can discard this operator before a cancelled worker exits.
-            process, lock = self.process, self.runtime_lock
+            lock = self.runtime_lock
 
             def release_when_stopped():
-                if process.poll() is None:
+                if any(proc.poll() is None for proc in processes):
                     return 0.5
                 lock.close()
 
             if release_when_stopped() is not None:
                 bpy.app.timers.register(release_when_stopped, first_interval=0.5, persistent=True)
-        if self.process.poll() is not None:
+        if all(proc.poll() is not None for proc in processes):
             analysis.cleanup(self.destination, incomplete=True, discard_inputs=True, report=self.report)
         node = find_node(self.node_key)
         if node is not None:
@@ -555,10 +716,16 @@ class CorridorKeyCancel(Operator):
     bl_label = "Cancel CorridorKey analysis"
 
     node_name: StringProperty()
+    job_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
-        node = get_node(context, self.node_name)
-        if node and (job := JOBS.get(node_key(node))):
+        if self.job_id:
+            # The status bar has no node editor context. Ignore stale clicks after a rerun.
+            job = next((j for j in JOBS.values() if j.destination.name == self.job_id), None)
+        else:
+            node = get_node(context, self.node_name)
+            job = JOBS.get(node_key(node)) if node else None
+        if job and not job.cancelled:
             job.request_cancel()
             return {"FINISHED"}
         return {"CANCELLED"}
@@ -603,4 +770,20 @@ class CorridorKeyClearBake(Operator):
 
 
 
-CLASSES = (CorridorKeyAnalyze, CorridorKeyCancel, CorridorKeyClearBake)
+class CorridorKeyUseCurrentFrame(Operator):
+    bl_idname = "node.corridorkey_use_current_frame"
+    bl_label = "Use Current Frame"
+    bl_description = "Set Hint Frame to the current timeline frame"
+    bl_options = {"UNDO"}
+
+    node_name: StringProperty()
+
+    def execute(self, context):
+        node = get_node(context, self.node_name)
+        if not node or node_key(node) in JOBS or cache.has_bake(node):
+            return {"CANCELLED"}
+        node.hint_frame = context.scene.frame_current
+        return {"FINISHED"}
+
+
+CLASSES = (CorridorKeyUseCurrentFrame, CorridorKeyAnalyze, CorridorKeyCancel, CorridorKeyClearBake)

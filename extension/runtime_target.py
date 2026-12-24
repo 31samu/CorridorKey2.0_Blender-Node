@@ -2,6 +2,7 @@
 """Supported runtime combinations. No Blender or PyTorch imports."""
 
 from dataclasses import dataclass
+from functools import cache
 import platform
 import sys
 
@@ -58,3 +59,28 @@ UNSUPPORTED = "CorridorKey requires Apple Silicon with MPS or Windows x64 with N
 
 def is_mps():
     return TARGET is not None and TARGET.gpu == "MPS"
+
+
+@cache
+def metal_working_set_gib():
+    """Query the default Metal device once, without starting a model worker."""
+    if not is_mps():
+        return None
+    import ctypes as c
+
+    try:
+        metal = c.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+        create = c.CFUNCTYPE(c.c_void_p)(("MTLCreateSystemDefaultDevice", metal))
+        release = c.CFUNCTYPE(None, c.c_void_p)(("objc_release", objc))
+        selector = c.CFUNCTYPE(c.c_void_p, c.c_char_p)(("sel_registerName", objc))
+        read_size = c.CFUNCTYPE(c.c_uint64, c.c_void_p, c.c_void_p)(("objc_msgSend", objc))
+        device = create()
+        if device:
+            try:
+                size = read_size(device, selector(b"recommendedMaxWorkingSetSize"))
+                return size / 2**30 if size else None
+            finally:
+                release(device)
+    except (OSError, AttributeError):
+        return None

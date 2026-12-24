@@ -8,7 +8,7 @@ from bpy.types import AddonPreferences, Operator
 from . import jobs, model_session, runtime_target, setup_ui
 from .node_tree import (
     CARRY_CONFIDENCE, CARRY_HINT, OVERLAP, RESOLUTION, resolution_preset,
-    ALL_FRAMES, DEFAULT_DESPILL, DEFAULT_HINT_CONFIDENCE, DESPILL_SCREEN, DESPILL_STRENGTH,
+    ALL_FRAMES, CUSTOM_FRAME, DEFAULT_DESPILL, DEFAULT_HINT_CONFIDENCE, DESPILL_SCREEN, DESPILL_STRENGTH,
     FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, SCREEN_DIRECTIONS, TIME_AWARENESS_ITEMS, WINDOW_SIZE,
 )
 from .runtime_target import BACKEND_NAME
@@ -158,6 +158,7 @@ class CorridorKeyPreferences(AddonPreferences):
         items=(
             ("FIRST", FIRST_FRAME, "Sample the hint at Start Frame"),
             ("ALL", ALL_FRAMES, "Sample the hint at every analyzed frame"),
+            ("CUSTOM", CUSTOM_FRAME, "Sample one timeline frame and analyze in both directions"),
         ),
         default="FIRST",
     )

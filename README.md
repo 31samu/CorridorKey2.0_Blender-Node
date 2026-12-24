@@ -6,7 +6,7 @@ This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](
 
 Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
-**[↓ Manual Download 0.9.23](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.23.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
+**[↓ Manual Download 0.9.33](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.33.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
 
 **Install with Blender updates** \
 Enable *Allow Online Access*. In *Preferences → Get Extensions → Repositories → + → Add Remote Repository*, paste this URL and enable *Check for Updates on Startup*.
@@ -34,6 +34,7 @@ I’m looking for reports from more Apple Silicon Macs and Windows PCs with NVID
 - **Bad matte** - include the source resolution, frame range and whether you used the scene compositor or Sequencer. Check [setup and analysis logs](Setup.md#cache-and-diagnostics) for errors and remove personal paths before sharing.
 </details>
 ㅤ
+(outdated image)
 
 ![CorridorKey compositor node](images/node.webp)
 
@@ -44,8 +45,8 @@ I’m looking for reports from more Apple Silicon Macs and Windows PCs with NVID
 | Mac | Edition | Analyze | Per frame | Peak backend memory |
 | --- | --- | ---: | ---: | ---: |
 | M1 iMac | MPS 0.8.13 · PyTorch attention | 45.67 s | 2.85 s | 3.42 GiB |
-| M1 Pro | MPS 0.9.22 · PyTorch attention | 22.45 s | 1.40 s | 3.58 GiB |
-| M1 Pro | MPS 0.9.22 · Native MPSGraph | 19.88 s | 1.24 s | 3.56 GiB |
+| M1 Pro | MPS 0.9.24 · PyTorch attention | 19.02 s | 1.19 s | 3.87 GiB |
+| M1 Pro | MPS 0.9.24 · Native MPSGraph | 15.97 s | 1.00 s | 3.83 GiB |
 
 Times are medians of three timed bakes after one warm-up. [Compare the two Macs with the same attention settings](performance.md#m1-imac-comparison).
 

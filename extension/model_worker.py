@@ -69,17 +69,27 @@ def run_job(directory, argv, strip):
 def main():
     sys.path[:0] = [sys.argv[1], str(Path(__file__).parent)]
     for line in sys.stdin.buffer:
-        path, argv, strip = json.loads(line)
+        item = json.loads(line)
+        path, argv, strip = item[:3]
+        wait_ready = item[3] if len(item) > 3 else None
+        wait_abort = item[4] if len(item) > 4 else None
         directory = Path(path)
         # Native library messages must go to the right job's log too.
         with (directory / "analysis.log").open("ab") as log:
             os.dup2(log.fileno(), 1)
             os.dup2(log.fileno(), 2)
+        if wait_ready:
+            os.environ["CORRIDORKEY_WAIT_INPUT_READY"] = wait_ready
+            if wait_abort:
+                os.environ["CORRIDORKEY_WAIT_INPUT_ABORT"] = wait_abort
         try:
             run_job(directory, argv, strip)
         except BaseException:
             traceback.print_exc()
             return 1
+        finally:
+            os.environ.pop("CORRIDORKEY_WAIT_INPUT_READY", None)
+            os.environ.pop("CORRIDORKEY_WAIT_INPUT_ABORT", None)
         with open(os.devnull, "wb") as null:
             os.dup2(null.fileno(), 1)
             os.dup2(null.fileno(), 2)

@@ -22,6 +22,8 @@ def check_overlap(addon, root):
     with patch("extension.add_overlap_panel"):
         tree, _, node = new_node(addon)
     assert len(node.panel_states) == 2
+    hint_panel = node.node_tree.interface.items_tree["Alpha Hint Settings"]
+    assert [item.name for item in hint_panel.interface_items][-2:] == ["Hint Frames", "Hint Frame"]
     node.show_overlap = True
     node.overlap = 35
     node.carry_confidence = 0.75
@@ -30,6 +32,14 @@ def check_overlap(addon, root):
     refresh_overlap()
     assert len(node.panel_states) == 3 and not node.panel_states[-1].is_collapsed
     assert node.overlap == 35 and node.carry_confidence == 0.75
+    for mode in ("Custom Frame", "All Frames", "First Frame", "Custom Frame"):
+        node.inputs[addon.HINT_FRAMES].default_value = mode
+        addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
+        refresh_overlap()
+        assert node.inputs["Hint Frame"].hide == (mode != "Custom Frame")
+    assert not node.inputs["Hint Frame"].is_inactive
+    node.inputs["Hint Frame"].default_value = 47
+    assert node.hint_frame == 47
 
     tree, _, node = new_node(addon)
     tree.links.remove(node.inputs["Image"].links[0])
@@ -202,6 +212,39 @@ def check_inputs(addon, root):
     assert snapshot() != before
 
 
+def check_analysis_status(addon, root):
+    from extension.jobs import draw_analysis_status
+
+    header = Mock()
+    draw_analysis_status(header, bpy.context)
+    header.layout.row.assert_not_called()
+    job = SimpleNamespace(destination=root, cancelled=False, request_cancel=Mock(),
+                          message="2/3 · Loading model…", progress=0.1, timing=addon.analysis.Timing())
+    addon.JOBS[1] = job
+    try:
+        row = header.layout.row.return_value
+        draw_analysis_status(header, bpy.context)
+        row.row.return_value.progress.assert_called_once_with(factor=0.1, type="BAR", text="10%")
+        row.reset_mock()
+        job.message = "2/3 · Analyzing windows 6/10"
+        job.progress = addon.analysis.overall_progress(2, 6, 10)
+        job.timing.remaining = 84
+        draw_analysis_status(header, bpy.context)
+        row.row.return_value.progress.assert_called_once_with(factor=0.58, type="BAR", text="58%")
+        row.label.assert_any_call(text="Stage ~1m 24s left")
+        cancel = bpy.ops.node.corridorkey_pytorch_cancel
+        assert cancel(job_id="previous-job") == {'CANCELLED'}
+        job.request_cancel.assert_not_called()
+        assert cancel(job_id=row.operator.return_value.job_id) == {'FINISHED'}
+        job.request_cancel.assert_called_once()
+        job.cancelled = True
+        row.reset_mock()
+        draw_analysis_status(header, bpy.context)
+        row.operator.assert_not_called()
+    finally:
+        addon.JOBS.clear()
+
+
 def check_cancel(addon, root):
     _, _, node = new_node(addon)
     result = root / "result"
@@ -229,7 +272,7 @@ def check_cancel(addon, root):
     # Noisy logs without a window line must not reset progress back to loading once past prep.
     log.write_bytes(b"warning\n" * 100)
     progress_job = SimpleNamespace(
-        log=log, baking=False, timing=addon.analysis.Timing(),
+        log=log, baking=False, feedback=None, timing=addon.analysis.Timing(),
         progress=0.5, message="2/3 · Analyzing windows 2/4", area=None,
         exported=0, frame_count=4, config={"native_formats": True},
         sequences=addon.torch_backend.output_sequences(root / "result"),
@@ -238,6 +281,20 @@ def check_cancel(addon, root):
     progress_job.timing.stage = 2
     addon.CorridorKeyAnalyze.read_progress(progress_job)
     assert progress_job.message == "2/3 · Analyzing windows 2/4"
+    assert progress_job.progress == 0.5
+    log.write_bytes(b"  window 1/4 [")
+    addon.CorridorKeyAnalyze.read_progress(progress_job)
+    assert progress_job.progress == 0.5
+    log.write_bytes(b"  window 4/4 [")
+    progress_job.config["cache_format"] = "PRORES"
+    addon.CorridorKeyAnalyze.read_progress(progress_job)
+    assert progress_job.progress == 0.9
+    progress = addon.analysis.overall_progress
+    assert progress(1, 1, 2) == 0.05
+    assert progress(1, 2, 2) == progress(2) == 0.1
+    assert progress(2, 4, 4) == progress(3) == 0.9
+    assert progress(3, 2, 4) == 0.95
+    assert progress(3, 4, 4) == 1.0
 
 
 def check_estimate(addon, root):
@@ -312,6 +369,9 @@ def check_release_after_job(addon, root):
         config={"context": "effect"}, destination=root, discard_inputs=False,
         sequences=(), start_frame=1, frame_count=1, show_time_estimate=False, report=Mock(),
     )
+    job.feedback = addon.torch_backend.WindowFeedback(dict(first=1, last=2, carry_hint=True, hint=dict(every_frame=False)))
+    job.log.write_bytes(b"Auto VRAM: 3.0 GB available at 512x256 -> hann_chunk=1, hann_stride=1, low_vram=True\n"
+                        b"[WARNING] Even a single-frame window may not fit this GPU at this resolution.\n")
     job.inputs_at_start = addon.analysis_inputs(node, scene, job.config)
     job.finish = addon.CorridorKeyAnalyze.finish.__get__(job)
     prefs = SimpleNamespace(keep_model_loaded=False)
@@ -326,6 +386,9 @@ def check_release_after_job(addon, root):
         assert addon.CorridorKeyAnalyze.modal(job, context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
         publish.assert_called_once()
         finish.assert_called_once()
+    assert "window_summary" not in node.node_tree
+    assert job.feedback.memory_warning
+    assert node.node_tree["window_warning"] == "Hint affects one frame only"
     assert frame.is_file() and not marker.exists()
 
 
@@ -446,3 +509,76 @@ def check_hidden_group(addon, root):
     assert reopened_node.node_tree.name.startswith(".")
     assert "UserGroup" in bpy.data.node_groups
     assert listed_groups(reopened_tree) == ["UserGroup"]
+
+
+def check_overlap_startup(addon, root):
+    from extension import jobs
+
+    # Detection checks infer.py for CORRIDORKEY_WAIT_INPUT_READY.
+    old_checkout = root / "old"
+    old_checkout.mkdir()
+    (old_checkout / "infer.py").write_text("print('legacy')\n")
+    assert not jobs.backend_supports_wait_ready(old_checkout)
+
+    new_checkout = root / "new"
+    new_checkout.mkdir()
+    (new_checkout / "infer.py").write_text("CORRIDORKEY_WAIT_INPUT_READY\n")
+    assert jobs.backend_supports_wait_ready(new_checkout)
+
+    event = SimpleNamespace(type="TIMER")
+
+    def make_job(bake_rc=0, backend_rc=None):
+        bake_proc = Mock()
+        bake_proc.poll.return_value = bake_rc
+        bake_proc.returncode = bake_rc
+        backend_proc = Mock()
+        backend_proc.poll.return_value = backend_rc
+        backend_proc.returncode = backend_rc
+        ready = root / "scratch" / "bake.ready"
+        abort = root / "scratch" / "bake.abort"
+        job = SimpleNamespace(
+            baking=True, cancelled=False, completion=None,
+            process=bake_proc, bake_process=bake_proc, backend_process=backend_proc,
+            bake_ready=ready, bake_abort=abort,
+            timing=addon.analysis.Timing(), area=None,
+            remove_snapshot=Mock(), read_progress=Mock(),
+            finish=Mock(return_value={"FINISHED"}),
+        )
+        return job, bake_proc, backend_proc
+
+    # 1. Bake succeeds -> transitions to preloaded backend and touches fallback ready file.
+    job, bake_proc, backend_proc = make_job(bake_rc=0, backend_rc=None)
+    state = addon.CorridorKeyAnalyze.modal(job, None, event)
+    assert state == {"RUNNING_MODAL"}
+    assert not job.baking and job.process is backend_proc
+    assert job.progress == 0.1
+    assert job.bake_ready.is_file()
+    job.remove_snapshot.assert_called_once()
+    job.bake_ready.unlink()
+
+    # 2. Bake fails -> aborts and stops preloaded backend, finishes with baking=True.
+    job, bake_proc, backend_proc = make_job(bake_rc=1, backend_rc=None)
+    with patch.object(jobs.process_control, "stop") as stop:
+        addon.CorridorKeyAnalyze.modal(job, None, event)
+    assert job.baking
+    assert job.bake_abort.is_file()
+    stop.assert_called_once_with(backend_proc)
+    job.finish.assert_called_once()
+    job.bake_abort.unlink()
+
+    # 3. Preloaded backend crashes early while bake is still running -> stops bake and finishes.
+    job, bake_proc, backend_proc = make_job(bake_rc=None, backend_rc=1)
+    with patch.object(jobs.process_control, "stop") as stop:
+        addon.CorridorKeyAnalyze.modal(job, None, event)
+    assert not job.baking and job.process is backend_proc
+    stop.assert_called_once_with(bake_proc)
+    job.finish.assert_called_once()
+
+    # 4. request_cancel stops both active processes and touches abort marker.
+    job, bake_proc, backend_proc = make_job(bake_rc=None, backend_rc=None)
+    with patch.object(jobs.process_control, "stop") as stop:
+        addon.CorridorKeyAnalyze.request_cancel(job)
+    assert job.cancelled and job.bake_abort.is_file()
+    assert stop.call_count == 2
+    stop.assert_any_call(bake_proc)
+    stop.assert_any_call(backend_proc)

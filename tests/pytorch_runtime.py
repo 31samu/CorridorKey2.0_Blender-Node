@@ -609,3 +609,37 @@ def check_macos_native_attention(addon, root):
     expected = (mps_root / target.python, runtime.backend_path(mps_root), mps_root / target.ffmpeg)
     maybe_build.assert_called_once_with(mps_root, expected)
     assert runtime.installed_paths(mps_root, target)[1] == expected[1]
+
+
+def check_window_feedback(addon, root):
+    log = root / "analysis.log"
+    config = dict(first=11, last=19, carry_hint=True, hint=dict(index=4, every_frame=False))
+    feedback = addon.torch_backend.WindowFeedback(config)
+    log.write_bytes(b"  Auto VRAM: 3.0 GB available at 512x256 -> hann_chunk=1,")
+    feedback.update(log)
+    assert not feedback.warning
+    with log.open("ab") as stream:
+        stream.write(b" hann_stride=1, low_vram=True (CUDA reference peak 2.7 GB)\n"
+                     b"  [WARNING] Even a single-frame window may not fit this GPU at this "
+                     b"resolution. Inference may run out of memory.\n")
+    assert addon.analysis.failure_message(log, False).startswith("Analysis failed")
+    with log.open("ab") as stream:
+        stream.write(b"    Hann stage1: chunk=1, stride=1, windows=5\n" + b"noise\n" * 4000)
+        stream.write(b"RuntimeError: MPS backend out of memory\n")
+    feedback.update(log)
+    assert feedback.warning.splitlines() == ["Hint affects one frame only", "One frame may exceed budget"]
+    assert addon.analysis.failure_message(log, False).startswith("Low memory")
+    with log.open("ab") as stream:
+        stream.write(b"  Retrying MPS Auto after memory exhaustion: 5 -> 4 frames\n"
+                     b"  Auto VRAM: 4.7 GB available at 512x256 -> hann_chunk=4, hann_stride=2, low_vram=True\n")
+    feedback.update(log)
+    assert not feedback.warning and feedback.attempt_start > 0
+    assert addon.analysis.log_tail(log, feedback.attempt_start).startswith(b"  Auto VRAM:")
+    for carry, every, warning in (
+        (True, False, ""), (False, False, "Hint limited to first window"),
+        (True, True, "Carry replaces shared hints"), (False, True, ""),
+    ):
+        config.update(carry_hint=carry, hint=dict(index=0, every_frame=every))
+        feedback = addon.torch_backend.WindowFeedback(config)
+        feedback.update_warnings(4, 2)
+        assert feedback.warning == warning

@@ -1,6 +1,6 @@
 # PyTorch setup
 
-[Download the 0.9.23 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.23.zip) for Blender 5.3 or later.
+[Download the 0.9.33 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.33.zip) for Blender 5.3 or later.
 
 ### Pre-1.0 compatibility
 
@@ -64,13 +64,15 @@ In the add-on preferences, **Show Time Estimate** and **Show Storage Estimate** 
 
 With **Show Time Estimate** on, a successful bake provides a timing sample for similar settings. The estimate scales with frame count and appears as **~32s** or **~1m 05s**. Model loading, memory pressure and source complexity can affect the actual time. The extension keeps the latest sample for up to 50 configurations in a local `timing.json` beside its runtime. Only settings and durations are stored. Turning the option off stops reading and updating the file and keeps existing samples for later.
 
-**Analyze** ignores render borders. The node shows elapsed time and an estimate for the current stage once enough progress samples arrive. This works even with **Show Time Estimate** off. If you reconnect the footage or change tracked inputs during analysis, the node warns you and leaves the completed files in **Cache Folder**. Run **Analyze** again for the new inputs.
+**Analyze** ignores render borders. One progress bar covers the whole job. Baking takes the first 10%, analysis the next 80%, and export the last 10%. These are approximate shares of work. The node shows elapsed time and an estimate for the current stage once enough progress samples arrive. Blender’s bottom-right status bar shows the same stage and estimate across workspaces. Click **×** there to cancel analysis. Both displays work even with **Show Time Estimate** off. If you reconnect the footage or change tracked inputs during analysis, the node warns you and leaves the completed files in **Cache Folder**. Run **Analyze** again for the new inputs.
 
 ### Analysis settings
 
 **Analysis Resolution** offers 100% (default), 50%, 25%, and Custom. Choose Custom to set any whole percentage from 1 to 100. At 50%, the model processes a 1920 × 1080 plate at 960 × 540 and the backend resizes the result to 1920 × 1080. Lower settings can lose fine detail. Input and output caches stay full size. Choose **Clear Bake** before changing analysis settings.
 
-**Time Awareness** defaults to **Single Frame**. **Fit to Memory** chooses the largest frame window estimated to fit available GPU memory at the selected analysis resolution. Multi-frame windows overlap by 50%. Choose **Four Frames** or **Custom** (1–80 frames) to set the window yourself.
+**Time Awareness** defaults to **Single Frame**. **Fit to Memory** chooses the largest frame window estimated to fit available GPU memory at the selected analysis resolution. With the updated backend, Auto considers 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64 and 80 frames. Multi-frame windows advance by half their size. The last window can overlap more to fit the end of the clip. Before analysis, the node warns if a connected hint has zero confidence or the selected window limits its reach. On Apple Silicon, it checks Metal’s recommended working set once and warns if even the smallest two-frame window is unlikely to fit. Larger inputs or other allocations can still cause a single-frame fallback.
+
+**One frame may exceed budget** means the predicted memory for one frame plus a safety margin exceeds the backend’s target. This warning clears on success. Hint limitations stay visible. Update the backend in preferences to use the 40% Metal working-set budget. If MPS runs out of memory during multi-frame inference, Auto retries the clip with smaller windows and reduced batches down to one frame. Choose **Four Frames** or **Custom** (1–80 frames) to set the window yourself.
 
 Expand **Overlap** below **Alpha Hint Settings** to adjust Temporal Overlap, Carry Hint and Carry Hint Confidence. Single Frame has no overlap. Fit to Memory chooses the overlap automatically.
 
@@ -78,7 +80,9 @@ All three settings stay visible when the panel is open. Unavailable settings are
 
 **Carry Hint** reuses predicted mattes on overlapping frames. This can replace an **All Frames** hint on those frames. Disable it to preserve supplied hints or prevent errors from carrying forward. **Carry Hint Confidence** defaults to 0.95 and controls trust in those predictions.
 
-Under **Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, or **All Frames** to sample it throughout the analysis range. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint during analysis.
+Under **Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, **All Frames** to sample it throughout the range, or **Custom Frame** to pick a single frame. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint during analysis.
+
+For **Custom Frame**, update the backend in preferences. Enter the timeline number in **Hint Frame**, directly below **Hint Frames**. You can also scrub to a clear frame, right-click the node and choose **Use Current Frame**. The frame must be inside the range. Scrubbing afterward leaves the selection fixed. Analysis starts at that frame and runs backward and forward. To carry the hint across windows, use **Four Frames** with 50% overlap and **Carry Hint** enabled. With a one-frame window, including when **Fit to Memory** chooses one, only the selected frame receives the hint.
 
 For Apple Vision Mask, connect its **Matte** output to **Alpha Hint**. **First Frame** samples only the first frame of the analysis range. With single-frame processing, later frames receive no hint. Choose **All Frames** for a moving mask. If a previous bake has blank frames, clear the CorridorKey bake and analyze again after updating the extension.
 
@@ -126,7 +130,7 @@ Use **Custom Paths** to override the cache folder or select your own Python exec
 
 Under **Cache** in the add-on preferences, **Delete Cache Files on Clear Bake** and **Delete Cache Files on Node Deletion** are independent and off by default. Each removes the remaining cache for that bake unless this project still uses it or the folder contains unrecognized files. Undo cannot restore deleted files. Leave these options off if other projects need the same bake.
 
-The optional MB or GB estimate on **Analyze** counts uncompressed input, hint and output frames. A connected **Alpha Hint** with positive confidence adds one temporary 16-bit RGB image for **First Frame** or one per analyzed frame for **All Frames**. Each costs six bytes per pixel before PNG compression. Scene bakes use the connected Image or Movie Clip dimensions when directly linked (including through reroutes) and fall back to the render resolution after applying the resolution percentage for other inputs. Strip bakes use the strip’s native dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
+The optional MB or GB estimate on **Analyze** counts uncompressed input, hint and output frames. A connected **Alpha Hint** with positive confidence adds one temporary 16-bit RGB image for **First Frame** or **Custom Frame**, or one per analyzed frame for **All Frames**. Each costs six bytes per pixel before PNG compression. Scene bakes use the connected Image or Movie Clip dimensions when directly linked (including through reroutes) and fall back to the render resolution after applying the resolution percentage for other inputs. Strip bakes use the strip’s native dimensions. Compression can reduce actual usage. Leave extra space for the project snapshot and temporary model files. If the estimate exceeds available space, Blender warns you when analysis starts.
 
 If the node reports **Bake files missing**, restore the cache to its original location or choose **Clear Bake** and then **Analyze**. The node checks for the MOV file or the first and displayed frames of an image sequence. While the warning is visible, **Clear Bake** leaves any remaining files in place.
 

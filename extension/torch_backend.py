@@ -80,6 +80,8 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if hint := config.get("hint"):
         hint_option = "--hint_video" if hint["every_frame"] else "--hint_first_frame"
         command.extend((hint_option, hint["path"], "--hint_quality", str(hint["confidence"])))
+        if hint.get("index"):
+            command.extend(("--hint_frame_index", str(hint["index"])))
     if "session" in config:
         return command
     command = [str(python), "-E", "-s", "-X", "utf8", "-u", *command]
@@ -105,6 +107,57 @@ def output_sequences(output, cache_format="ZIP"):
         OutputSequence(KEYED_FRAMES, folder, f".{ext}", "STRAIGHT", LINEAR_COLOR_SPACE),
         OutputSequence(RAW_FOREGROUND, folder, f".{ext}", "NONE", LINEAR_COLOR_SPACE),
     )
+
+
+class WindowFeedback:
+    """Read each profile once, including retries after Stage 1 starts."""
+
+    def __init__(self, config):
+        self.config = config
+        self.offset = 0
+        self.attempt_start = 0
+        self.memory_warning = False
+        self.hint_warning = ""
+
+    @property
+    def warning(self):
+        if self.memory_warning:
+            return (self.hint_warning + "\nOne frame may exceed budget").strip()
+        return self.hint_warning
+
+    def update(self, path):
+        try:
+            with path.open("rb") as log:
+                log.seek(self.offset)
+                for line in log:
+                    if not line.endswith(b"\n"):
+                        break
+                    self.offset += len(line)
+                    if b"Even a single-frame window may not fit" in line:
+                        self.memory_warning = True
+                    if b"Retrying MPS Auto" in line:
+                        self.attempt_start = self.offset
+                    if b"Auto VRAM:" not in line:
+                        continue
+                    match = re.search(rb"hann_chunk=(\d+), hann_stride=(\d+),", line)
+                    if match:
+                        self.update_warnings(*map(int, match.groups()))
+        except OSError:
+            pass
+
+    def update_warnings(self, chunk, stride):
+        self.memory_warning = False
+        self.hint_warning = ""
+        config = self.config
+        count = config["last"] - config["first"] + 1
+        hint = config.get("hint")
+        index = hint.get("index", 0) if hint else 0
+        longest = max(index + 1, count - index)
+        carry = longest > chunk > stride and config["carry_hint"]
+        if hint and hint["every_frame"] and carry:
+            self.hint_warning = "Carry replaces shared hints"
+        elif hint and not hint["every_frame"] and longest > chunk and not carry:
+            self.hint_warning = "Hint affects one frame only" if chunk == 1 else "Hint limited to first window"
 
 
 def read_progress(data):
