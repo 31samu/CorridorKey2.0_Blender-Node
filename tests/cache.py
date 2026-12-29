@@ -22,11 +22,16 @@ def check_cache(addon, root):
         for index in range(2):
             frame.save(filepath=str(folder / f"{index:06d}.png"))
     bpy.data.images.remove(frame)
-    addon.publish_sequences(node, sequences, 11, 2)
+    with patch.object(type(sequences[0]), "locate", wraps=sequences[0].locate) as locate:
+        addon.publish_sequences(node, sequences, 11, 2)
+        locate.assert_called_once_with(2)
+    images = [node.node_tree.nodes[seq.node_name].image for seq in sequences]
+    assert images[0] != images[1] and [im.alpha_mode for im in images] == ["STRAIGHT", "NONE"]
     assert not addon.cache_missing(node, 12)
 
-    # An older bake may still contain the former two-line Auto summary.
-    node.node_tree["window_summary"] = "2 frames · 512×256 · 4.0 GiB\nOverlap 1 · Carry on"
+    node.node_tree["window_warning"] = (
+        "Hint affects one frame only\nOne frame may exceed budget\nMemory budget below estimate"
+    )
     project = str(root / "test.blend")
     name = tree.name
     bpy.ops.wm.save_as_mainfile(filepath=project)
@@ -50,15 +55,16 @@ def check_cache(addon, root):
     )
     layout = Mock()
     addon.CorridorKeyNode.draw_buttons(node, context, layout)
-    assert call(text="2 frames · 512×256 · 4.0 GiB") not in layout.label.call_args_list
-    assert call(text="Overlap 1 · Carry on") not in layout.label.call_args_list
+    assert call(text="Hint affects one frame only", icon="INFO") in layout.label.call_args_list
+    assert call(text="One frame may exceed budget", icon="INFO") not in layout.label.call_args_list
+    assert call(text="Memory budget below estimate", icon="INFO") not in layout.label.call_args_list
     assert call(text="Bake files missing", icon="ERROR") in layout.label.call_args_list
     operator = SimpleNamespace(node_name=node.name, report=print)
     with patch.object(addon.cache, "bake_cache_directory") as deletion_check:
         assert addon.CorridorKeyClearBake.execute(operator, context) == {"FINISHED"}
         deletion_check.assert_not_called()
     assert not addon.has_bake(node)
-    assert "window_summary" not in node.node_tree
+    assert "window_warning" not in node.node_tree
 
     # A matte has no second image. Clearing it must restore both color sources.
     sequences = addon.torch_backend.output_sequences(result, "MATTE")

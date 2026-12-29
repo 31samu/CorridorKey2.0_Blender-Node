@@ -5,7 +5,7 @@ Measure how long Blender takes to **Analyze 16 frames at 720p** plus a quick **2
 ## Run the benchmark
 
 1. **Unzip the benchmark kit** into a writable folder. Leave the extension ZIP inside it. If you already have the matching extension and backend set up in Blender 5.3 or later, skip to step 3.
-2. **Set up CorridorKey once.** In Blender, go to Preferences → Get Extensions → Install from Disk and select the extension ZIP. Enable Allow Online Access. In Preferences → Add-ons → CorridorKey PyTorch Node, click **Set Up CorridorKey** or **Update Backend** and wait for it to finish.
+2. **Set up CorridorKey once.** In Blender, go to Preferences → Get Extensions → Install from Disk and select the extension ZIP. Enable Allow Online Access. In Preferences → Add-ons → CorridorKey 2.0 Node, click **Set Up CorridorKey** or **Update Backend** and wait for it to finish.
 3. **Start the test** using the instructions below. Plug in your laptop and close other GPU-heavy apps first.
 
 | Computer | How to start |

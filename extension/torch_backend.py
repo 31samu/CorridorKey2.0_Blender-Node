@@ -11,6 +11,7 @@ from .node_tree import window_stride
 from .runtime_target import BACKEND_NAME
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND, OutputSequence
 
+EXR_FORMATS = ("PIZ", "ZIP", "NONE")
 PNG_FORMATS = ("PNG", "PNG10", "MATTE")
 LINEAR_COLOR_SPACE = "Linear Rec.709"
 PROGRESS_LINE = re.compile(rb"^ +window (\d+)/(\d+) \[", re.MULTILINE)
@@ -28,27 +29,36 @@ def validate_runtime(python, checkout, ffmpeg):
         raise ValueError("Install FFmpeg on PATH or choose the FFmpeg executable in the add-on preferences.")
 
 
+def output_plan(cache_format, *, native, strip):
+    """Describe the backend files and any conversion needed before playback."""
+    writer = cache_format if native else "ZIP"
+    if native and strip and cache_format == "PRORES":
+        # Restore strip orientation before the single lossy encode.
+        writer = "PNG"
+    return {
+        "writer": writer,
+        "kind": "alpha" if cache_format == "MATTE" else "cutout",
+        "format": "video" if writer == "PRORES" else "png" if writer in PNG_FORMATS else "exr",
+        "convert": writer == "ZIP" and cache_format != "ZIP",
+        "finish_png": cache_format in PNG_FORMATS or cache_format == "PRORES",
+    }
+
+
 def analysis_command(python, checkout, ffmpeg, config, output, fps):
     cache_format = config["cache_format"]
-    native = config.get("native_formats", False)
-    writer_format = cache_format if native else "ZIP"
-    strip = config["context"] == "strip"
-    if native and strip and cache_format == "PRORES":
-        # Undo per-frame rotations before the single lossy encode.
-        writer_format = "PNG"
-    if writer_format == "PRORES":
-        output_format = "video"
-    else:
-        output_format = "png" if writer_format in PNG_FORMATS else "exr"
+    plan = config["output_plan"]
+    writer_format = plan["writer"]
     command = [
         str(checkout / "infer.py"),
         "--input", config["destination"], "--output_dir", str(output),
-        "--output_format", output_format, "--outputs", "alpha" if cache_format == "MATTE" else "cutout",
+        "--output_format", plan["format"], "--outputs", plan["kind"],
         "--exr_dtype", "float" if cache_format in PNG_FORMATS else config["exr_dtype"],
         "--despill_strength", str(config["despill_strength"]),
         "--frame_dir_linear", "--frame_dir_fps", str(fps),
         "--ffmpeg_bin", str(ffmpeg), "--temp_dir", str(output.parent / "scratch"),
     ]
+    if config.get("preview") and config["last"] > config["first"]:
+        command.append("--preview_first_frame")
     if config["model_scale"] != 1:
         command.extend(("--model_scale", str(config["model_scale"])))
     if not config["carry_hint"]:
@@ -85,11 +95,10 @@ def analysis_command(python, checkout, ffmpeg, config, output, fps):
     if "session" in config:
         return command
     command = [str(python), "-E", "-s", "-X", "utf8", "-u", *command]
-    if strip or writer_format != cache_format:
-        geometry = str(Path(config["destination"]) / "geometry.json") if strip else "-"
+    if config["context"] == "strip" or plan["convert"]:
         return [
             str(python), "-I", "-X", "utf8", str(Path(__file__).with_name("fit_bake.py")), "key",
-            geometry, str(output), writer_format, cache_format, config["exr_dtype"], *command,
+            str(output.parent), *command,
         ]
     return command
 

@@ -3,13 +3,12 @@
 
 import bpy
 
-from .runtime_target import BACKEND_NAME
 from .sequences import KEYED_FRAMES, RAW_FOREGROUND
 
 NODE_ID = "CompositorNodeCorridorKeyPyTorch"
 LEGACY_NODE_ID = "CompositorNodeCorridorKeyMPS"
 NODE_IDS = {NODE_ID, LEGACY_NODE_ID}
-NODE_LABEL = f"CorridorKey2.0 ({BACKEND_NAME})"
+NODE_LABEL = "CorridorKey 2.0"
 INTERNAL_TREE_NAME = ".CorridorKey2.0"
 
 
@@ -134,7 +133,6 @@ def add_overlap_panel(node):
     tree.links.new(settings.inputs["X"].links[0].from_socket, mix.inputs[0])
     tree.links.new(combine.outputs[0], mix.inputs[1])
     tree.links.new(mix.outputs[0], settings.inputs["X"])
-    sync_overlap(node)
 
 
 def overlap_enabled(node):
@@ -279,11 +277,10 @@ def add_analysis_controls(tree):
     group_output = next(n for n in nodes if n.type == "GROUP_OUTPUT" and n.is_active_output)
     menu = nodes.new("GeometryNodeMenuSwitch")
     menu.data_type = "FLOAT"
-    for item, label in zip(menu.enum_items, (FIRST_FRAME, ALL_FRAMES), strict=True):
-        item.name = label
-    menu.inputs[FIRST_FRAME].default_value = 0.0
-    menu.inputs[ALL_FRAMES].default_value = 1.0
-    add_custom_hint(tree)
+    menu.enum_items.new(CUSTOM_FRAME)
+    for index, label in enumerate((FIRST_FRAME, ALL_FRAMES, CUSTOM_FRAME)):
+        menu.enum_items[index].name = label
+        menu.inputs[label].default_value = float(index)
     links.new(group_input.outputs[HINT_FRAMES], menu.inputs["Menu"])
     menu.inputs["Menu"].default_value = FIRST_FRAME
     interface.items_tree[HINT_FRAMES].default_value = FIRST_FRAME
@@ -294,33 +291,26 @@ def add_analysis_controls(tree):
     links.new(settings.outputs[0], group_output.inputs[ANALYSIS_SETTINGS])
 
 
-def add_custom_hint(tree):
-    # Append without replacing existing menu identifiers or socket links.
-    if tree.get("custom_hint_menu") or HINT_FRAMES not in tree.interface.items_tree:
-        return
-    for menu in tree.nodes:
-        if menu.bl_idname == "GeometryNodeMenuSwitch" and FIRST_FRAME in menu.inputs:
-            if CUSTOM_FRAME not in menu.inputs:
-                menu.enum_items.new(CUSTOM_FRAME)
-                menu.inputs[CUSTOM_FRAME].default_value = 2.0
-            tree.interface.items_tree[HINT_FRAMES].description = HINT_FRAMES_DESCRIPTION
-            if ALPHA_HINT in tree.interface.items_tree:
-                tree.interface.items_tree[ALPHA_HINT].description = HINT_DESCRIPTION
-            tree["custom_hint_menu"] = True
-            return
-
-
 def sync_hint_frame(node):
     tree = node.node_tree
     mode = node.inputs.get(HINT_FRAMES)
     if not mode:
         return
-    add_custom_hint(tree)
     name = HINT_FRAME["name"]
     if name not in node.inputs:
-        # Capture the 0.9.25 property before its getter switches to the socket.
+        # Append to the existing menu so saved selections and links survive.
+        items = tree.interface.items_tree
+        menu = next((n for n in tree.nodes if n.bl_idname == "GeometryNodeMenuSwitch" and FIRST_FRAME in n.inputs), None)
+        if not menu:
+            return
+        if CUSTOM_FRAME not in menu.inputs:
+            menu.enum_items.new(CUSTOM_FRAME)
+            menu.inputs[CUSTOM_FRAME].default_value = 2.0
+        items[HINT_FRAMES].description = HINT_FRAMES_DESCRIPTION
+        if ALPHA_HINT in items:
+            items[ALPHA_HINT].description = HINT_DESCRIPTION
         value = node.hint_frame
-        panel = tree.interface.items_tree[HINT_FRAMES].parent
+        panel = items[HINT_FRAMES].parent
         socket = tree.interface.new_socket(name=name, in_out="INPUT", parent=panel,
                                            socket_type="NodeSocketInt", description=HINT_FRAME["description"])
         socket.default_value = HINT_FRAME["default"]
@@ -328,7 +318,9 @@ def sync_hint_frame(node):
         group = next(n for n in tree.nodes if n.type == "GROUP_INPUT")
         settings = next(n for n in tree.nodes if n.label == ANALYSIS_SETTINGS)
         tree.links.new(group.outputs[name], settings.inputs["Z"])
-    node.inputs[name].hide = node.inputs[HINT_FRAMES].default_value != CUSTOM_FRAME
+    # The node draws the value beside its clock button. Keep existing links accessible.
+    if not node.inputs[name].is_linked:
+        node.inputs[name].hide = True
 
 
 def add_live_despill(tree):

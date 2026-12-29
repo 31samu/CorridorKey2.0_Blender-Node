@@ -20,19 +20,30 @@ from nodes import new_node
 def check_update_notes(addon, root):
     runtime = addon.setup_runtime
     prefs = SimpleNamespace(runtime_python="", runtime_checkout="", runtime_ffmpeg="")
-    pins = runtime.PREVIOUS_BACKENDS
-    assert runtime.BACKEND_REVISION not in pins and len(set(pins)) == len(pins)
+    prefs.show_time_estimate = prefs.show_storage_estimate = False
+    _, _, node = new_node(addon)
+    context = SimpleNamespace(scene=bpy.context.scene, preferences=SimpleNamespace(
+        addons={addon.ADDON_ID: SimpleNamespace(preferences=prefs)}))
     for checkout, message in (
-        (root / f"backend-{pins[0]}", "1 backend update behind"),
-        (root / f"backend-{pins[2]}", "3 backend updates behind"),
         (root / ("backend-" + "a" * 40), "Backend update available"),
         (root / "backend", "Backend update available"),
         (runtime.backend_path(root), None),
     ):
+        layout = Mock()
+        paths = (root / "python", checkout, root / "ffmpeg")
+        with patch.object(addon.setup_ui, "cached_managed_paths", return_value=paths):
+            addon.CorridorKeyNode.draw_buttons(node, context, layout)
+        row = layout.row.return_value
+        if message:
+            assert row.operator.call_args.kwargs["text"] == "Update Backend"
+            row.split.assert_not_called()
+        else:
+            actions = row.split.return_value.operator.call_args_list
+            assert [action.kwargs["text"] for action in actions] == ["Analyze", "Preview"]
         layout, update, links = Mock(), Mock(), Mock()
         layout.row.side_effect = [update, links] if message else [links]
         with patch.object(addon.setup_ui, "runtime_root", return_value=root):
-            addon.setup_ui.draw_setup(layout, prefs, (root / "python", checkout, root / "ffmpeg"), busy=True)
+            addon.setup_ui.draw_setup(layout, prefs, paths, busy=True)
         links.operator.assert_any_call("wm.url_open", text="Model License", icon="URL")
         links.operator.assert_any_call("wm.path_open", text="Open Runtime Folder", icon="FILE_FOLDER")
         if message:
@@ -147,6 +158,18 @@ def check_windows_update(addon, root):
 
 
 def check_targets(addon, root):
+    plan = addon.torch_backend.output_plan
+    for fmt in ("PIZ", "ZIP", "NONE", "MATTE", "PRORES", "PNG10"):
+        strip = plan(fmt, native=True, strip=True)
+        assert strip["writer"] == ("PNG" if fmt == "PRORES" else fmt)
+        assert strip["format"] == ("png" if fmt in ("MATTE", "PRORES", "PNG10") else "exr")
+        assert not strip["convert"]
+        fallback = plan(fmt, native=False, strip=True)
+        assert fallback["writer"] == "ZIP" and fallback["format"] == "exr"
+        assert fallback["convert"] == (fmt != "ZIP")
+        assert fallback["finish_png"] == (strip["format"] == "png")
+        assert fallback["kind"] == strip["kind"] == ("alpha" if fmt == "MATTE" else "cutout")
+
     targets = addon.runtime_target
     assert targets.select_target("darwin", "arm64") == targets.MPS
     assert targets.select_target("win32", "AMD64") == targets.CUDA
@@ -168,7 +191,7 @@ def check_targets(addon, root):
     with (patch.object(addon.setup_ui, "managed_paths", return_value=paths),
           patch.object(addon.torch_backend, "validate_runtime"),
           patch.object(targets, "TARGET", targets.CUDA)):
-        assert not addon.setup_ui.update_available()
+        assert not addon.setup_ui.update_available(addon.setup_ui.managed_paths())
         for fmt in ("PIZ", "ZIP", "NONE", "MATTE", "PRORES", "PNG10"):
             prefs.cache_format = fmt
             config, command, sequences = addon.prepare_analysis(context, node, prefs, root)
@@ -220,23 +243,26 @@ def check_targets(addon, root):
         assert "--no_carry_hint" in command and "--carry_hint_quality" not in command
         assert not {"--hann_chunk", "--hann_stride", "--low_vram"}.intersection(command)
         node.temporal = "1"
-        for previous in (root / "backend-5ea6b5377527171eef36712b06154eeae2da509c", root / "ck"):
+        assert config["overlap_startup"]
+        for previous in (root / ("backend-" + "a" * 40), root / "ck"):
             with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
-                assert addon.setup_ui.update_available()
-                node.resolution_percent = 50
-                try:
-                    addon.prepare_analysis(context, node, prefs, root)
-                except ValueError as error:
-                    assert "Analysis Resolution" in str(error)
-                else:
-                    raise AssertionError("Outdated backend accepted reduced resolution")
-                node.resolution_percent = 100
-                config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-                assert "session" not in config and not config.get("native_formats")
-                assert any(arg.endswith("fit_bake.py") for arg in command)
-                assert "--png_rgb_bits" not in command
-                assert command[command.index("--output_format") + 1] == "exr"
-                assert command[command.index("--exr_dtype") + 1] == "float"
+                for percent in (50, 100):
+                    node.resolution_percent = percent
+                    with TestCase().assertRaisesRegex(ValueError, "Update .* Backend"):
+                        addon.prepare_analysis(context, node, prefs, root)
+        custom = root / "custom"
+        custom.mkdir()
+        prefs.runtime_python, prefs.runtime_checkout = str(paths[0]), str(custom)
+        for marker in ("", "CORRIDORKEY_WAIT_INPUT_READY"):
+            (custom / "infer.py").write_text(marker)
+            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
+            assert config["overlap_startup"] == bool(marker)
+            assert "session" not in config and not config.get("native_formats")
+            assert any(arg.endswith("fit_bake.py") for arg in command)
+            assert "--png_rgb_bits" not in command
+            assert command[command.index("--output_format") + 1] == "exr"
+            assert command[command.index("--exr_dtype") + 1] == "float"
+        prefs.runtime_python = prefs.runtime_checkout = ""
     with (patch.object(addon.setup_ui, "managed_paths", return_value=paths),
           patch.object(addon.torch_backend, "validate_runtime"),
           patch.object(targets, "TARGET", targets.MPS)):
@@ -255,19 +281,23 @@ def check_targets(addon, root):
         node.temporal = "AUTO"
         automatic, command, _ = addon.prepare_analysis(context, node, prefs, root)
         assert not automatic["larger_batches"] and batch not in command
+        assert "--preview_first_frame" not in command
+        node.custom_range = True
+        node.start_frame, node.bake_end = 11, 17
+        scene.frame_set(12)
+        preview, command, _ = addon.prepare_analysis(context, node, prefs, root, preview=True)
+        assert preview["last"] == 15 and "--preview_first_frame" in command
+        assert "--hann_chunk" not in command
+        node.custom_range = False
         node.temporal = "1"
         assert "--mps_bf16" not in command and "--mps_fast_reconstruction" not in command
         prefs.keep_model_loaded = True
         prefs.cache_format = "PNG10"
         current = addon.inference_options(node, prefs, *paths[:2])
         assert current["mps_optimized"] and current["native_formats"] and current["session"][1] == str(checkout)
-        previous = root / "backend-5ea6b5377527171eef36712b06154eeae2da509c"
-        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], previous, paths[2])):
-            assert addon.setup_ui.update_available()
-            config, command, _ = addon.prepare_analysis(context, node, prefs, root)
-            assert "session" not in config and not config.get("mps_optimized")
-            assert "--mps_fp16" not in command and "--mps_bf16" not in command
-            assert addon.analysis_cost(node, scene, prefs, 5, current)[1] != addon.analysis_cost(node, scene, prefs, 5, config)[1]
+        with patch.object(addon.setup_ui, "managed_paths", return_value=(paths[0], root / "backend", paths[2])):
+            with TestCase().assertRaisesRegex(ValueError, "Update .* Backend"):
+                addon.prepare_analysis(context, node, prefs, root)
         prefs.mps_optimized = False
         config, command, _ = addon.prepare_analysis(context, node, prefs, root)
         assert not config["mps_optimized"] and "--mps_fp16" not in command
@@ -286,17 +316,30 @@ def check_setup_progress(addon, root):
     read(op)
     assert op.transfer == ("Package", 30, 100)
     with op.log.open("ab") as log:
-        log.write(b"SETUP 3 Downloading models\n")
+        log.write(b"SETUP 3 Downloading models\n[corridorkey] corridorkey_v2.safetensors\n")
     weights = root / "models/weights"
     partial = weights / ".cache/huggingface/download/hash.etag.incomplete"
     partial.parent.mkdir(parents=True)
     partial.write_bytes(b"123")
     read(op)
     assert op.transfer[:2] == ("Models", 3)
+    assert op.message == "3/4 · Downloading CorridorKey"
+    op.timing.since -= 5
     partial.rename(weights / "corridorkey_v2.safetensors")
     (weights / "foundation_stats.safetensors").write_bytes(b"12")
     read(op)
     assert op.transfer[:2] == ("Models", 5)
+    assert "MB/s" in ui.model_status(op.timing, op.last_write)
+    op.last_write -= 12
+    read(op)
+    assert op.timing.remaining is None
+    assert "Waiting" in ui.model_status(op.timing, op.last_write)
+    with op.log.open("ab") as log:
+        log.write(b"[c-radio] nvidia/C-RADIOv4-SO400M\n")
+    partial.write_bytes(b"1234")
+    read(op)
+    assert op.message == "3/4 · Downloading C-RADIO"
+    assert op.timing.remaining is not None
     with op.log.open("ab") as log:
         log.write(b"SETUP 4 Verifying\n")
     read(op)

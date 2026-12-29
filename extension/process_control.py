@@ -34,3 +34,11 @@ def stop(process):
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def stop_and_wait(process):
+    stop(process)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass

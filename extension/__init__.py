@@ -24,7 +24,7 @@ from .node_tree import (
     LEGACY_NODE_ID, NODE_ID, NODE_IDS, NODE_LABEL, RUNNING_STATUS, TIME_AWARENESS_ITEMS,
     WINDOW_SIZE, add_live_despill, add_mask_preview, add_processing_sockets, analysis_range, time_awareness, window_stride,
     hide_internal_tree, image_input_link, image_is_linked, node_key, organize_sockets, source_range,
-    sync_analysis_controls, update_image_output,
+    remove_range_playback, sync_analysis_controls, update_image_output,
 )
 from .sequences import KEYED_FRAMES, SEQUENCE_NODES
 
@@ -64,23 +64,26 @@ def set_start_frame(node, _context):
                 source.frame_start = node.start_frame
 
 
-
 def seed_custom_range(node, context):
     if node.custom_range and not node.is_property_set("start_frame"):
         node.start_frame, node.bake_end = source_range(node, context.scene)
 
 
-pending_overlap = set()
+pending_node_controls = set()
 
 
-def refresh_overlap():
-    while pending_overlap:
-        node = find_node(pending_overlap.pop())
+def sync_node_controls(node):
+    hide_internal_tree(node.node_tree)
+    sync_hint_frame(node)
+    add_overlap_panel(node)
+    sync_overlap(node)
+
+
+def refresh_node_controls():
+    while pending_node_controls:
+        node = find_node(pending_node_controls.pop())
         if node and node.node_tree and node.id_data.is_editable and node.node_tree.is_editable:
-            hide_internal_tree(node.node_tree)
-            sync_hint_frame(node)
-            add_overlap_panel(node)
-            sync_overlap(node)
+            sync_node_controls(node)
 
 
 class CorridorKeyNodeBase:
@@ -115,7 +118,6 @@ class CorridorKeyNodeBase:
 
     def init(self, _context):
         tree = bpy.data.node_groups.new(INTERNAL_TREE_NAME, "CompositorNodeTree")
-        tree["corridorkey_layout"] = 1  # Unversioned graphs also use layout 1.
         tree.color_tag = "MATTE"
         image_input = tree.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
         image_input.hide_value = True
@@ -154,8 +156,7 @@ class CorridorKeyNodeBase:
         self.outputs[ANALYSIS_SETTINGS].hide = True
         self.custom_range = prefs.default_custom_range if prefs else False
         self.width = 245
-        sync_hint_frame(self)
-        add_overlap_panel(self)
+        sync_node_controls(self)
 
     def copy(self, source_node):
         original = source_node.node_tree
@@ -221,14 +222,18 @@ class CorridorKeyNodeBase:
         temporal.prop(self, "temporal", text="")
         if self.temporal == "CUSTOM":
             fields.prop(self, "window_size")
-        if job or baked:
-            warning = self.node_tree.get("window_warning", "") if baked else ""
-            if job and job.feedback:
-                warning = job.feedback.warning
-            for line in warning.splitlines():
-                # Earlier builds saved the temporary budget warning with the bake.
-                if not baked or line not in {"One frame may exceed budget", "Memory budget below estimate"}:
-                    layout.label(text=line, icon="INFO")
+        frame_socket = self.inputs.get(HINT_FRAME["name"])
+        if hint_mode and hint_mode.default_value == CUSTOM_FRAME and not (frame_socket and frame_socket.is_linked):
+            row = fields.row(align=True)
+            row.prop(self, "hint_frame")
+            row.operator(jobs.CorridorKeyUseCurrentFrame.bl_idname, text="", icon="TIME").node_name = self.name
+        warning = self.node_tree.get("window_warning", "") if baked else ""
+        if job and job.feedback:
+            warning = job.feedback.warning
+        for line in warning.splitlines():
+            # Older builds saved temporary memory estimates with successful bakes.
+            if not baked or line not in {"One frame may exceed budget", "Memory budget below estimate"}:
+                layout.label(text=line, icon="INFO")
         # Native socket changes have no per-node callback. Defer graph edits
         # until after Blender has finished drawing the node.
         combine = self.node_tree.nodes.get(OVERLAP_SETTINGS)
@@ -236,13 +241,11 @@ class CorridorKeyNodeBase:
         missing = not combine and OVERLAP["name"] not in self.inputs and ANALYSIS_SETTINGS in self.outputs
         stale = combine and tuple(s.is_linked for s in combine.inputs) != overlap_enabled(self)
         unhidden = not self.node_tree.name.startswith(".")
-        frame_socket = self.inputs.get(HINT_FRAME["name"])
-        old_hint = hint_mode and (not frame_socket or (
-            not frame_socket.is_linked and frame_socket.hide != (hint_mode.default_value != CUSTOM_FRAME)))
-        if (missing or stale or unhidden or old_hint) and self.id_data.is_editable and self.node_tree.is_editable:
-            pending_overlap.add(node_key(self))
-            if not bpy.app.timers.is_registered(refresh_overlap):
-                bpy.app.timers.register(refresh_overlap)
+        stale_hint = hint_mode and (not frame_socket or (not frame_socket.is_linked and not frame_socket.hide))
+        if (missing or stale or unhidden or stale_hint) and self.id_data.is_editable and self.node_tree.is_editable:
+            pending_node_controls.add(node_key(self))
+            if not bpy.app.timers.is_registered(refresh_node_controls):
+                bpy.app.timers.register(refresh_node_controls)
         frame_row = fields.split(factor=0.48)
         frame_row.prop(self, "custom_range")
         if self.custom_range and not baked and job is None:
@@ -263,7 +266,8 @@ class CorridorKeyNodeBase:
                 layout.label(text="Bake files missing", icon="ERROR")
                 layout.label(text="Restore files or clear bake")
             row = layout.row(align=True)
-            row.operator("node.corridorkey_pytorch_clear_bake", text="Clear Bake").node_name = self.name
+            clear = "Clear Preview" if self.node_tree.get("preview") else "Clear Bake"
+            row.operator("node.corridorkey_pytorch_clear_bake", text=clear).node_name = self.name
             image = self.node_tree.nodes[KEYED_FRAMES].image
             path = Path(bpy.path.abspath(image.filepath, library=image.library))
             job_folder = path.parent.parent if image.source == "MOVIE" else path.parent.parent.parent
@@ -272,15 +276,18 @@ class CorridorKeyNodeBase:
         else:
             busy = bool(JOBS) and linked
             label = ANALYSIS_BUSY_MESSAGE if busy else "Analyze"
+            needs_update = False
             if linked and not busy and last >= first:
                 prefs = context.preferences.addons[ADDON_ID].preferences
-                if prefs.show_time_estimate or prefs.show_storage_estimate:
+                paths = None
+                if not (prefs.runtime_checkout or prefs.runtime_python):
+                    paths = setup_ui.cached_managed_paths()
+                    needs_update = setup_ui.update_available(paths)
+                if not needs_update and (prefs.show_time_estimate or prefs.show_storage_estimate):
                     count = last - first + 1
                     options = {}
-                    if prefs.show_time_estimate and not (prefs.runtime_checkout or prefs.runtime_python):
-                        paths = setup_ui.cached_managed_paths()
-                        if paths:
-                            options = inference_options(self, prefs, paths[0], paths[1])
+                    if prefs.show_time_estimate and paths:
+                        options = inference_options(self, prefs, paths[0], paths[1])
                     size, key = analysis_cost(self, context.scene, prefs, count, options,
                                               warm=model_session.will_reuse(options))
                     estimates = []
@@ -292,11 +299,20 @@ class CorridorKeyNodeBase:
                     if estimates:
                         label += "  " + " · ".join(estimates)
             row = layout.row()
-            row.enabled = linked and not busy
-            row.operator(
-                "node.corridorkey_pytorch_analyze",
-                text=label,
-            ).node_name = self.name
+            if needs_update:
+                row.enabled = setup_ui.active_setup is None
+                row.operator(setup_ui.CorridorKeySetup.bl_idname, text="Update Backend", icon="IMPORT")
+            else:
+                row.enabled = linked and not busy
+                if not busy:
+                    row = row.split(factor=0.68, align=True)
+                analyze = row.operator("node.corridorkey_pytorch_analyze", text=label)
+                analyze.node_name = self.name
+                analyze.preview = False
+                if not busy:
+                    preview = row.operator("node.corridorkey_pytorch_analyze", text="Preview")
+                    preview.node_name = self.name
+                    preview.preview = True
             if self.status and not busy:
                 layout.label(text=self.status)
             if self.last_job and not busy:
@@ -324,7 +340,6 @@ def draw_cache_folder(layout, directory):
         layout.operator("wm.path_open", text="Cache Folder", icon="FILE_FOLDER").filepath = str(directory)
 
 
-
 def draw_hint_menu(self, context):
     node = getattr(context, "active_node", None)
     if not node or node.bl_idname not in NODE_IDS or not node.node_tree:
@@ -340,7 +355,6 @@ def draw_keying_menu(self, context):
     operator.use_transform = True
 
 
-
 CLASSES = (
     *setup_ui.CLASSES, *preferences.CLASSES, CorridorKeyNode, CorridorKeyLegacyNode, *jobs.CLASSES,
 )
@@ -348,7 +362,7 @@ CLASSES = (
 
 @bpy.app.handlers.persistent
 def restore_node_state(_filepath):
-    pending_overlap.clear()
+    pending_node_controls.clear()
     PENDING_DELETIONS.clear()
     # A project saved mid-run includes the disabled settings link, but no worker.
     for tree in tuple(bpy.data.node_groups):
@@ -357,9 +371,10 @@ def restore_node_state(_filepath):
         for node in tree.nodes:
             if node.bl_idname not in NODE_IDS or not node.node_tree or not node.node_tree.is_editable:
                 continue
-            hide_internal_tree(node.node_tree)
-            sync_hint_frame(node)
-            add_overlap_panel(node)
+            sync_node_controls(node)
+            # Older previews switched back to the input outside the sampled frame.
+            if node.node_tree.get("preview") and not node.node_tree.get("matte_only"):
+                remove_range_playback(node.node_tree)
             if node.status == RUNNING_STATUS:
                 sync_analysis_controls(node.node_tree)
                 node.status = "Analysis interrupted. Run again."
@@ -369,8 +384,8 @@ def register():
     existing = bpy.types.Node.bl_rna_get_subclass_py(LEGACY_NODE_ID)
     if existing is not None:
         if existing.__module__ == __name__:
-            raise RuntimeError("CorridorKey PyTorch is partially registered from an earlier error. Restart Blender and enable it again.")
-        raise RuntimeError("Disable the old CorridorKey MPS extension before enabling CorridorKey PyTorch.")
+            raise RuntimeError("CorridorKey 2.0 Node is partially registered from an earlier error. Restart Blender and enable it again.")
+        raise RuntimeError("Disable the old CorridorKey MPS extension before enabling CorridorKey 2.0 Node.")
     registered = []
     hooks = []
     try:
@@ -395,13 +410,13 @@ def register():
 
 
 def unregister():
-    if bpy.app.timers.is_registered(refresh_overlap):
-        bpy.app.timers.unregister(refresh_overlap)
+    if bpy.app.timers.is_registered(refresh_node_controls):
+        bpy.app.timers.unregister(refresh_node_controls)
     cache.timing_history.cache_clear()
     setup_ui.clear_managed_paths_cache()
     if bpy.app.timers.is_registered(cleanup_deleted_nodes):
         bpy.app.timers.unregister(cleanup_deleted_nodes)
-    pending_overlap.clear()
+    pending_node_controls.clear()
     PENDING_DELETIONS.clear()
     if setup_ui.active_setup is not None:
         setup_ui.active_setup.cancel(None)

@@ -10,7 +10,7 @@
 - Aim to preserve existing nodes, settings, connections, and compatible bakes across updates. When changing node layouts, add and test automatic migrations where practical. Document known breaking changes and any manual steps users need to take.
 
 - Put release-facing usage and installation docs in `README.md` and `Setup.md` for each build. Put documentation images in `images/`.
-- Use the workspace's sibling `../test-footage/` for local clips and blend files, and `../.setup/` for temporary Blender probes and logs. Keep generated frames, analysis caches, model weights, and installed runtimes outside the repository. Saved blend files can reference analysis caches, so check before deleting caches or changing their layout.
+- Use the workspace's sibling `../test-footage/` for local clips and blend files, and `../testing/` for temporary Blender probes and logs. Keep generated frames, analysis caches, model weights, and installed runtimes outside the repository. Saved blend files can reference analysis caches, so check before deleting caches or changing their layout.
 - Keep old versions of the extension in the workspace's sibling `../oldVersions/` for easy future reference.
 
 ## Build and check
@@ -20,7 +20,7 @@
 - Build every versioned ZIP, including test builds, directly in the repository root. From the repository root, run `blender --factory-startup --command extension build --source-dir extension --output-dir .`.
 - For node changes, analyze a short clip in the scene compositor. Also check a Sequencer strip compositor on MPS when the change affects that path. Check the affected outputs, frame alignment, and playback after reopening the blend file when changing sequence paths or cache handling. For job lifecycle changes, check cancel and rerun. For setup failures, inspect the setup log. For analysis failures, inspect `analysis.log` in the job folder.
 - Report which build, platform, and behavior you tested. Apple Silicon exercises MPS. CUDA runtime and inference checks for the Windows build require Windows with a supported NVIDIA GPU.
-- On macOS, check each ZIP after building or copying it into the repository root. Run `ls -lO "<zip-path>"`. If the flags include `hidden`, run `chflags nohidden "<zip-path>"` and verify that the flag is gone. Copies from `.setup/` can inherit this flag.
+- On macOS, check each ZIP after building or copying it into the repository root. Run `ls -lO "<zip-path>"`. If the flags include `hidden`, run `chflags nohidden "<zip-path>"` and verify that the flag is gone.
 - Verify the ZIP against the manifest and source files, then move previous versions to `../oldVersions/`. Preserve distinct builds if filenames collide. Keep only the current ZIP beside `README.md` and `Setup.md`. Update download links in both files.
 
 ## Performance testing

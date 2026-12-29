@@ -10,7 +10,7 @@ import subprocess
 import uuid
 
 import bpy
-from bpy.props import StringProperty
+from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 
 from . import analysis, cache, model_session, process_control, runtime_target, setup_runtime, setup_ui, torch_backend
@@ -81,7 +81,6 @@ def redraw_area(area):
                 other.tag_redraw()
 
 
-
 def cleanup_deleted_nodes():
     # free() runs before Blender removes the node's reference to its group.
     # Resolve IDs again after the edit, including any intervening undo or paste.
@@ -107,7 +106,6 @@ def cleanup_deleted_nodes():
         cache.delete_unused_cache(directory, lambda level, message: print(f"CorridorKey: {message}"))
 
 
-
 def analysis_settings(node):
     return (time_awareness(node), node.resolution_percent,
             node.overlap, node.carry_hint, node.carry_confidence)
@@ -119,57 +117,17 @@ def analysis_cost(node, scene, prefs, count, options, *, warm=False):
     if image_input_link(node, socket_name=ALPHA_HINT) and node.inputs[HINT_CONFIDENCE].default_value > 0:
         hints = count if node.inputs[HINT_FRAMES].default_value == ALL_FRAMES else 1
     width, height = input_size(node, scene, strip)
-    precision = prefs.exr_dtype if prefs.cache_format in {"PIZ", "ZIP", "NONE"} else "half"
+    cache_format = options.get("cache_format", prefs.cache_format)
+    precision = prefs.exr_dtype if cache_format in torch_backend.EXR_FORMATS else "half"
     size = analysis.cache_estimate(count, width, height, hints, exr_dtype=precision,
-                                   matte_only=prefs.cache_format == "MATTE")
-    key = (width, height, bool(strip), *analysis_settings(node), options.get("larger_batches", False), prefs.cache_format,
+                                   matte_only=cache_format == "MATTE")
+    key = (width, height, bool(strip), *analysis_settings(node), options.get("larger_batches", False), cache_format,
            options.get("backend", ""), options.get("mps_optimized", False), prefs.native_attention)
+    if options.get("preview"):
+        key = (*key, "preview", count)
     if warm:
         key = (*key, "warm")
     return size, key
-
-
-def analysis_inputs(node, scene, config):
-    """Snapshot analysis inputs, excluding live mask and despill controls."""
-    settings = analysis_settings(node)
-    values = tuple(node.inputs[key].default_value for key in (HINT_CONFIDENCE, HINT_FRAMES))
-    if values[1] == CUSTOM_FRAME:
-        values += (node.hint_frame,)
-    links = []
-    visited = set()
-    pending = [node.inputs["Image"], node.inputs[ALPHA_HINT]]
-    while pending:
-        socket = pending.pop()
-        for link in socket.links:
-            if link.is_muted or not link.is_valid:
-                continue
-            source = link.from_node
-            links.append((socket.node.name, socket.identifier, link.from_node.name, link.from_socket.identifier))
-            if source in visited or source == node:
-                continue
-            visited.add(source)
-            links.append(source.mute)
-            if source.bl_idname == "CompositorNodeImage":
-                image = source.image
-                links.append((image.session_uid, image.filepath) if image else None)
-                links.append((source.frame_start, source.frame_duration, source.frame_offset, source.use_cyclic))
-            elif source.bl_idname == "CompositorNodeMovieClip":
-                clip = source.clip
-                links.append((clip.session_uid, clip.filepath) if clip else None)
-            pending.extend(source.inputs)
-    if config["context"] == "strip":
-        strip = scene.sequence_editor.strips.get(config["strip"]) if scene.sequence_editor else None
-        if strip:
-            links.append((strip.name, getattr(strip, "filepath", ""), strip.content_start,
-                          strip.left_handle, strip.right_handle))
-            if strip.type == "IMAGE":
-                links.append((strip.directory, tuple(item.filename for item in strip.elements)))
-        else:
-            links.append(None)
-    # Changing the active strip in the UI alone does not change this job.
-    if node.custom_range or config["context"] != "strip":
-        links.append(analysis_range(node, scene))
-    return settings, values, links
 
 
 def custom_group_types(stack, target):
@@ -198,7 +156,7 @@ def custom_group_types(stack, target):
     return sorted(types)
 
 
-def bake_config(context, node, destination, bake_size):
+def bake_config(context, node, destination, bake_size, *, preview=False):
     scene = context.scene
     editor = context.space_data
     tree = node.id_data
@@ -207,7 +165,15 @@ def bake_config(context, node, destination, bake_size):
     link = image_input_link(node)
     if link is None:
         raise ValueError("Connect the Image input before analyzing.")
-    first, last = analysis_range(node, scene)
+    if preview:
+        first = last = scene.frame_current
+        start, end = analysis_range(node, scene)
+        if start <= first <= end:
+            window = time_awareness(node)
+            count = 4 if window == "AUTO" else min(4, int(window))
+            last = min(end, first + count - 1)
+    else:
+        first, last = analysis_range(node, scene)
     if last < first:
         raise ValueError("End Frame must be at or after Start Frame.")
     config = {
@@ -218,6 +184,8 @@ def bake_config(context, node, destination, bake_size):
         "source_socket": link.from_socket.identifier,
         "despill_strength": 0.0,
     }
+    if preview:
+        config["preview"] = True
     for spec in OVERLAP_CONTROLS:
         if image_input_link(node, socket_name=spec["name"]):
             raise ValueError(f"Disconnect the {spec['name']} input and set it on the node.")
@@ -226,22 +194,24 @@ def bake_config(context, node, destination, bake_size):
     if confidence > 0:
         mode = analysis_setting(node, HINT_FRAMES)
         every_frame = mode == ALL_FRAMES
-        if mode == CUSTOM_FRAME and image_input_link(node, HINT_FRAME["name"]):
+        if mode == CUSTOM_FRAME and not preview and image_input_link(node, HINT_FRAME["name"]):
             raise ValueError("Disconnect Hint Frame and set it on the node.")
-        if mode == CUSTOM_FRAME and not first <= node.hint_frame <= last:
+        if mode == CUSTOM_FRAME and not preview and not first <= node.hint_frame <= last:
             raise ValueError(f"Set Hint Frame inside the analysis range ({first}–{last}).")
         config["hint"] = {
             "node": hint.from_node.name,
             "socket": hint.from_socket.identifier,
             "path": str(destination / ("matte-hints" if every_frame else "matte-hint.png")),
             "every_frame": every_frame,
-            "index": node.hint_frame - first if mode == CUSTOM_FRAME else 0,
+            "index": node.hint_frame - first if mode == CUSTOM_FRAME and not preview else 0,
             "confidence": confidence,
         }
     strip, modifier = strip_compositor(scene, tree)
     if strip:
         if strip not in scene.sequence_editor.strips[:]:
             raise ValueError("Linked baking is available on top-level strips.")
+        if preview:
+            config["last"] = last = min(last, strip.right_handle - 1)
         if not strip.left_handle <= first <= last < strip.right_handle:
             raise ValueError("Set Start and End Frame inside the selected strip.")
         config["custom_groups"] = custom_group_types(strip.modifiers, modifier)
@@ -252,7 +222,6 @@ def bake_config(context, node, destination, bake_size):
             config["custom_groups"] = custom_group_types(scene.compositor_effects, effect)
             return dict(config, context="effect", effect=index)
     raise ValueError("Open the scene compositor or select the strip that uses this compositor modifier.")
-
 
 
 def inference_options(node, prefs, python, checkout):
@@ -272,13 +241,6 @@ def inference_options(node, prefs, python, checkout):
         if runtime_target.is_mps():
             config["mps_optimized"] = prefs.mps_optimized
     return config
-
-
-def backend_supports_wait_ready(checkout):
-    try:
-        return b"CORRIDORKEY_WAIT_INPUT_READY" in (checkout / "infer.py").read_bytes()
-    except OSError:
-        return False
 
 
 def _active_processes(job):
@@ -301,25 +263,33 @@ def _signal_bake_abort(job):
         pass
 
 
-def prepare_analysis(context, node, prefs, destination):
+def prepare_analysis(context, node, prefs, destination, *, preview=False):
     python, checkout, ffmpeg = setup_ui.analysis_paths(prefs)
-    if node.resolution_percent < 100 and not prefs.runtime_checkout and setup_ui.update_available((python, checkout, ffmpeg)):
-        raise ValueError(f"Update the {BACKEND_NAME} backend in preferences for Analysis Resolution below 100%.")
     torch_backend.validate_runtime(python, checkout, ffmpeg)
     render = context.scene.render
-    config = bake_config(context, node, destination, scene_size(context.scene))
-    if config.get("hint", {}).get("index") and b"--hint_frame_index" not in (checkout / "infer.py").read_bytes():
-        raise ValueError("Update the CorridorKey backend in preferences to use a custom hint frame.")
+    config = bake_config(context, node, destination, scene_size(context.scene), preview=preview)
+    # Only custom checkouts may lack preview or hint support.
+    if prefs.runtime_checkout:
+        cli = (checkout / "infer.py").read_bytes()
+        if preview and b"--preview_first_frame" not in cli:
+            config["last"] = config["first"]
+        if config.get("hint", {}).get("index") and b"--hint_frame_index" not in cli:
+            raise ValueError("The custom backend does not support custom hint frames.")
+        config["overlap_startup"] = b"CORRIDORKEY_WAIT_INPUT_READY" in cli
+    else:
+        config["overlap_startup"] = True
     if config["context"] == "strip":
         if not runtime_target.TARGET.supports_strips:
             raise ValueError(f"Use the scene compositor for {BACKEND_NAME} analysis.")
         config["python"] = str(python)
     config["linear_color_space"] = torch_backend.LINEAR_COLOR_SPACE
-    config["cache_format"] = prefs.cache_format
+    # A matte alone would keep sampling live input colors as the playhead moves.
+    config["cache_format"] = "PNG" if preview and prefs.cache_format == "MATTE" else prefs.cache_format
     config["exr_dtype"] = "half" if prefs.cache_format == "PRORES" else prefs.exr_dtype
     config.update(inference_options(node, prefs, python, checkout))
-    if backend_supports_wait_ready(checkout):
-        config["overlap_startup"] = True
+    config["output_plan"] = torch_backend.output_plan(
+        config["cache_format"], native=config.get("native_formats", False), strip=config["context"] == "strip",
+    )
     output = destination / "result"
     command = torch_backend.analysis_command(python, checkout, ffmpeg, config, output, render.fps / render.fps_base)
     return config, command, torch_backend.output_sequences(output, config["cache_format"])
@@ -333,8 +303,12 @@ class CorridorKeyAnalyze(Operator):
 
     node_name: StringProperty()
 
+    preview: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
     @classmethod
     def description(cls, context, properties):
+        if properties.preview:
+            return f"Key frame {context.scene.frame_current} with up to four input frames and hold the result until cleared"
         node = get_node(context, properties.node_name)
         if node and image_is_linked(node):
             first, last = analysis_range(node, context.scene)
@@ -376,7 +350,8 @@ class CorridorKeyAnalyze(Operator):
                 # Acquire before reading the ready marker and hold through both subprocesses.
                 self.runtime_lock = setup_runtime.open_runtime_lock(root, shared=True)
             destination = cache.cache_root(prefs) / uuid.uuid4().hex
-            config, self.analysis_command, self.sequences = prepare_analysis(context, node, prefs, destination)
+            config, self.analysis_command, self.sequences = prepare_analysis(
+                context, node, prefs, destination, preview=getattr(self, "preview", False))
             self.native_attention = config["native_attention"]
             self.completion = None
             if "session" not in config:
@@ -390,7 +365,10 @@ class CorridorKeyAnalyze(Operator):
             self.scene_uid = context.scene.session_uid
             self.config = config
             self.feedback = torch_backend.WindowFeedback(config) if config["time_awareness"] == "AUTO" else None
-            self.inputs_at_start = analysis_inputs(node, context.scene, config)
+            if config["context"] == "strip":
+                strip = context.scene.sequence_editor.strips[config["strip"]]
+                self.strip_pointer = strip.as_pointer()
+                self.strip_offset = config["first"] - round(strip.content_start)
             self.discard_inputs = prefs.discard_inputs
             estimate, self.timing_key = analysis_cost(
                 node, context.scene, prefs, config["last"] - config["first"] + 1, config)
@@ -425,11 +403,7 @@ class CorridorKeyAnalyze(Operator):
                     self.launch(self.analysis_command)
                 except BaseException:
                     _signal_bake_abort(self)
-                    process_control.stop(self.bake_process)
-                    try:
-                        self.bake_process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    process_control.stop_and_wait(self.bake_process)
                     raise
                 self.backend_process = self.process
                 self.baking = True
@@ -446,7 +420,7 @@ class CorridorKeyAnalyze(Operator):
 
         self.node_key = node_key(node)
         self.start_frame = config["first"]
-        self.frame_count = config["last"] - config["first"] + 1
+        self.frame_count = 1 if config.get("preview") else config["last"] - config["first"] + 1
         self.area = context.area
         self.window_manager = context.window_manager
         self.cancelled = False
@@ -505,13 +479,9 @@ class CorridorKeyAnalyze(Operator):
         complete = self.completion is not None and self.completion.is_file()
         backend = getattr(self, "backend_process", None)
         if (self.baking and backend is not None and backend.poll() is not None
-                and not complete and (self.process.poll() is None or backend.returncode != 0)):
+                and not complete and (self.completion is not None or backend.returncode != 0)):
             # The overlapped backend exited early; stop baking and report its failure.
-            process_control.stop(self.process)
-            try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+            process_control.stop_and_wait(self.process)
             self.remove_snapshot()
             self.baking = False
             self.process = backend
@@ -521,7 +491,9 @@ class CorridorKeyAnalyze(Operator):
                 finally:
                     model_session.finish(backend, False)
             return self.finish()
-        if self.process.poll() is None and not complete:
+        # The backend can finish after bake.ready but before Blender exits.
+        # Its completion marker only applies once we switch to the backend.
+        if self.process.poll() is None and (self.baking or not complete):
             self.read_progress()
             return {"PASS_THROUGH"}
         if self.baking and self.process.returncode == 0 and not self.cancelled:
@@ -551,11 +523,7 @@ class CorridorKeyAnalyze(Operator):
         if self.baking and backend is not None:
             # Baking failed or was cancelled while the backend was preloading.
             _signal_bake_abort(self)
-            process_control.stop(backend)
-            try:
-                backend.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+            process_control.stop_and_wait(backend)
             if self.completion is not None:
                 model_session.finish(backend, False)
         if self.completion is not None:
@@ -592,14 +560,11 @@ class CorridorKeyAnalyze(Operator):
                         self.progress = analysis.overall_progress(3)
                         redraw_area(self.area)
                         return
-                    sequence = self.sequences[0]
-                    kind = "alpha" if self.config["cache_format"] == "MATTE" else "cutout"
-                    folder, extension = sequence.folder, sequence.extension
-                    if not self.config.get("native_formats"):
-                        folder = self.destination / "result" / f"baked-input_{kind}_exr"
-                        extension = ".exr"
+                    plan = self.config["output_plan"]
+                    kind, fmt = plan["kind"], plan["format"]
+                    folder = self.destination / "result" / f"baked-input_{kind}_{fmt}"
                     while (self.exported < self.frame_count and
-                           (folder / f"{kind}_{self.exported:06d}{extension}").is_file()):
+                           (folder / f"{kind}_{self.exported:06d}.{fmt}").is_file()):
                         self.exported += 1
                     progress = (3, "Writing frames", self.exported, self.frame_count)
                 elif not progress and self.timing.stage in (None, "loading", "preparing"):
@@ -635,16 +600,20 @@ class CorridorKeyAnalyze(Operator):
                 self.report({"ERROR"}, f"{node.status} See {self.log}")
                 return {"CANCELLED"}
 
-            scene = find_scene(self.scene_uid)
-            if scene is None:
-                return {"CANCELLED"}
-            if self.inputs_at_start != analysis_inputs(node, scene, self.config):
-                incomplete = False
-                node.status = "Input changed. Analyze again."
-                self.report({"WARNING"}, f"Inputs changed during analysis. Results kept in {self.destination}")
-                return {"CANCELLED"}
-            strip = scene.sequence_editor.strips[self.config["strip"]] if self.config["context"] == "strip" else None
-            cache.publish_sequences(node, self.sequences, self.start_frame, self.frame_count, strip)
+            # Publish the snapshot even if the user edited or disconnected its inputs.
+            first, strip = self.start_frame, None
+            if self.config["context"] == "strip":
+                scene = find_scene(self.scene_uid)
+                if scene:
+                    strips = [s for s, group in cache.strip_groups(scene) if group == node.id_data]
+                    # Follow renames, with a name fallback if undo rebuilt the strip.
+                    strip = next((s for s in strips if s.as_pointer() == self.strip_pointer), None)
+                    if strip is None:
+                        strip = next((s for s in strips if s.name == self.config["strip"]), None)
+                if strip:
+                    first = round(strip.content_start) + self.strip_offset
+            cache.publish_sequences(node, self.sequences, first, self.frame_count, strip,
+                                    preview=self.config.get("preview", False))
             if self.feedback:
                 self.feedback.update(self.log)
                 node.node_tree["window_warning"] = self.feedback.hint_warning

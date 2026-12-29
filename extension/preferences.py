@@ -12,6 +12,7 @@ from .node_tree import (
     FIRST_FRAME, HINT_CONFIDENCE, HINT_FRAMES, SCREEN_DIRECTIONS, TIME_AWARENESS_ITEMS, WINDOW_SIZE,
 )
 from .runtime_target import BACKEND_NAME
+from .torch_backend import EXR_FORMATS
 
 ADDON_ID = __package__
 
@@ -210,7 +211,7 @@ class CorridorKeyPreferences(AddonPreferences):
         cache = section("show_cache_cleanup")
         if cache:
             cache.prop(self, "cache_format")
-            if self.cache_format in {"PIZ", "ZIP", "NONE"}:
+            if self.cache_format in EXR_FORMATS:
                 cache.prop(self, "exr_dtype")
             elif self.cache_format == "MATTE":
                 cache.label(text="Image and Raw Foreground use input colors.", icon="INFO")
@@ -256,7 +257,7 @@ class CorridorKeyResetSettings(Operator):
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(
-            self, event, title="Reset CorridorKey PyTorch settings?",
+            self, event, title="Reset CorridorKey 2.0 Node settings?",
             message="This resets custom paths too. Models, nodes and baked files are kept.",
             confirm_text="Reset Settings",
         )

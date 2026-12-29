@@ -60,11 +60,17 @@ def restore_color_sources(tree):
     del tree["matte_only"]
 
 
-def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
-    located = [(sequence, *sequence.locate(frame_count)) for sequence in sequences]
+def publish_sequences(node, sequences, start_frame, frame_count, strip=None, *, preview=False):
+    # Image and Raw Foreground share files but need separate Blender alpha modes.
+    located = {}
+    for sequence in sequences:
+        key = sequence.folder, sequence.extension
+        if key not in located:
+            located[key] = sequence.locate(frame_count)
     images = {}
     try:
-        for sequence, first_frame, offset in located:
+        for sequence in sequences:
+            first_frame, offset = located[sequence.folder, sequence.extension]
             image = bpy.data.images.load(str(first_frame), check_existing=False)
             images[sequence.node_name] = image, offset
             if sequence.extension == ".mov":
@@ -99,7 +105,11 @@ def publish_sequences(node, sequences, start_frame, frame_count, strip=None):
         tree["bake_strip"] = strip.name
         tree["bake_offset"] = start_frame - round(strip.content_start)
     update_image_output(tree)
-    if node.custom_range:
+    if preview:
+        tree["preview"] = True
+    elif node.custom_range:
+        if strip:
+            node.start_frame, node.bake_end = start_frame, start_frame + frame_count - 1
         add_range_playback(tree, start_frame, start_frame + frame_count - 1)
 
 
@@ -134,7 +144,7 @@ def sync_strip_bakes(scene, _depsgraph):
             keyed = tree.nodes.get(KEYED_FRAMES)
             if not keyed or keyed.frame_start == first:
                 continue
-            if not node.custom_range:
+            if tree.get("preview") or not node.custom_range:
                 for name in SEQUENCE_NODES:
                     if source := tree.nodes.get(name):
                         source.frame_start = first
@@ -209,7 +219,7 @@ def bake_cache_directory(tree):
 
 def detach_sequences(tree):
     restore_color_sources(tree)
-    for key in ("bake_strip", "bake_offset", "window_summary", "window_warning"):
+    for key in ("bake_strip", "bake_offset", "window_warning", "preview"):
         if key in tree:
             del tree[key]
     for name in SEQUENCE_NODES:

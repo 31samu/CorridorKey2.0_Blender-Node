@@ -34,9 +34,16 @@ def check_custom_hint(addon, root):
     config = config_for(addon, node, root)
     assert (config["first"], config["last"], config["hint"]["index"]) == (11, 17, 4)
     assert not config["hint"]["every_frame"]
-    snapshot = addon.analysis_inputs(node, scene, config)
+    for mode, window, last in (("1", 1, 12), ("4", 4, 15), ("AUTO", 4, 15),
+                               ("CUSTOM", 2, 13), ("CUSTOM", 8, 15)):
+        node.temporal, node.window_size = mode, window
+        preview = addon.bake_config(context, node, root, (16, 16), preview=True)
+        assert (preview["first"], preview["last"], preview["hint"]["index"]) == (12, last, 0)
+    scene.frame_set(16)
+    assert addon.bake_config(context, node, root, (16, 16), preview=True)["last"] == 17
+    scene.frame_set(12)
+    assert (node.start_frame, node.bake_end, node.hint_frame) == (11, 17, 15)
     node.hint_frame = 18
-    assert snapshot != addon.analysis_inputs(node, scene, config)
     with TestCase().assertRaisesRegex(ValueError, "Hint Frame"):
         config_for(addon, node, root)
     node.inputs[addon.HINT_CONFIDENCE].default_value = 0
@@ -137,9 +144,7 @@ def check_strip(addon, root):
         warm_cfg, warm_cmd, _ = addon.prepare_analysis(context, node, prefs, root)
         assert warm_cfg["session"] == [str(paths[0]), str(checkout)]
         assert warm_cmd[0] == str(checkout / "infer.py")
-    before = addon.analysis_inputs(node, bpy.context.scene, config)
     strip.right_handle = 25
-    assert addon.analysis_inputs(node, bpy.context.scene, config) != before
     node.custom_range = True
     node.bake_end = 25
     with TestCase().assertRaisesRegex(ValueError, "inside the selected strip"):
@@ -290,6 +295,20 @@ def check_strip_render(addon, root):
             source.image.pixels[:] = [1 - index, 0, index, 1] * 256
             source.image.save(filepath=str(folder / f"{index:06d}.png"))
     node.custom_range = True
+    preview = addon.torch_backend.output_sequences(root / "preview", "PNG")
+    for folder in {seq.folder for seq in preview}:
+        folder.mkdir(parents=True)
+        source.image.save(filepath=str(folder / "000000.png"))
+    addon.publish_sequences(node, preview, 2, 1, strip, preview=True)
+    scene = bpy.context.scene
+    for frame in (2, 1):
+        scene.frame_set(frame)
+        scene.render.filepath = str(root / f"preview-{frame}.exr")
+        bpy.ops.render.render(write_still=True)
+        pixel = bpy.data.images.load(scene.render.filepath).pixels[:4]
+        assert pixel[2] > 0.9 and pixel[0] < 0.1, pixel
+    addon.cache.detach_sequences(node.node_tree)
+    assert "preview" not in node.node_tree
     addon.publish_sequences(node, sequences, 1, 2, strip)
     editor.active_strip = None
     strip.content_start += 10

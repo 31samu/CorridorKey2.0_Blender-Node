@@ -7,7 +7,7 @@ from extension import (
 )
 from extension.cache import cache_missing, has_bake, publish_sequences
 from extension.jobs import (
-    JOBS, CorridorKeyAnalyze, CorridorKeyClearBake, analysis_cost, analysis_inputs,
+    JOBS, CorridorKeyAnalyze, CorridorKeyClearBake, analysis_cost,
     bake_config, inference_options, prepare_analysis,
 )
 from extension.node_tree import (

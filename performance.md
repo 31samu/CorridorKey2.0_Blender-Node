@@ -871,3 +871,15 @@ Single-frame windows advance one frame at a time. Four-frame windows advance two
 - **MPS Blender Analyze.** PyTorch 2.9.1 on MPS padded the working canvas to 256 × 256. Timing includes plate baking, model loading, inference, EXR export, and loading the output back into Blender. Both runs wrote cutout and raw foreground. The Sequencer run also fitted the strip, restored its original dimensions after keying, and used a first-frame alpha hint.
 
 </details>
+
+## Preview window cost in 0.9.44
+
+Apple M1 Pro, 16 GB, PyTorch 2.9.1 MPS, backend `1e6695c`, FP16, native MPSGraph attention, larger batches. Tears of Steel 07_3b at 1280×720 and 25 fps, starting at timeline frame 14. The same Apple Vision bake supplied the first frame hint at 0.8. Time Awareness was 4 with 50% overlap and carry at 0.95. Each run used one window, so no carry occurred.
+
+| Input and output frames | Fresh process, median (three runs in seconds) | Loaded worker, median (three runs in seconds) |
+| --- | --- | --- |
+| 1 → 1 | 4.57 (6.09, 4.57, 4.37) | 1.49 (1.58, 1.48, 1.49) |
+| 4 → 4 | 6.66 (6.66, 6.70, 6.45) | 3.85 (4.51, 3.85, 3.82) |
+| 4 → 1, experimental | 5.20 (5.76, 5.17, 5.20) | 2.65 (3.06, 2.65, 2.45) |
+
+Timing covers process launch through exit or worker submission through completion after one priming job. It includes linear EXR input reads and half PIZ cutout writes. Blender baking, strip handling and result loading are excluded. The experimental runs followed the stock runs using a temporary backend copy that limited Stage 2 to the first frame. All six experimental outputs matched the first frame of the stock four-frame cold runs pixel for pixel. This comparison covers the first forward window only.

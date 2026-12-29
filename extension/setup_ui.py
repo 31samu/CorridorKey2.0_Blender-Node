@@ -18,6 +18,11 @@ ADDON_ID = __package__
 MODEL_LICENSE = "https://huggingface.co/nikopueringer/CorridorKey2.0/blob/main/LICENSE"
 # Combined size of the five pinned files in installer.MODEL_FILES.
 MODEL_BYTES = 5_075_900_628
+MODEL_LABELS = {
+    b"[corridorkey]": "CorridorKey", b"[c-radio]": "C-RADIO",
+    b"[moge]": "MoGe", b"[rvm]": "RVM",
+}
+FILE_WAIT_SECONDS = 10
 active_setup = None
 failed_log = None
 _paths_cache = None
@@ -38,6 +43,20 @@ def model_bytes(root):
         except FileNotFoundError:
             pass  # A download can finish between listing and stat.
     return total
+
+
+def model_status(timing, last_write):
+    now = time.monotonic()
+    if timing.current >= MODEL_BYTES:
+        return "Finishing model downloads…"
+    # Xet can buffer large chunks before the partial file grows.
+    if now - last_write >= FILE_WAIT_SECONDS:
+        return f"Waiting for next file update · {analysis.duration(now - last_write)}"
+    elapsed = now - timing.since
+    if elapsed >= 3 and timing.current > timing.first:
+        rate = (timing.current - timing.first) / elapsed / 1_000_000
+        return f"Average {rate:.1f} MB/s saved"
+    return "Measuring download speed…"
 
 
 def runtime_root(create=False):
@@ -96,18 +115,13 @@ def analysis_running():
     return bool(addon and addon.JOBS)
 
 
-_UNSET = object()
-
-
-def update_available(paths=_UNSET):
-    if paths is _UNSET:
-        paths = managed_paths()
+def update_available(paths):
     return paths is not None and paths[1] != installer.backend_path(paths[1].parent)
 
 
 def uses_fork(prefs, checkout):
     return (not prefs.runtime_checkout and not prefs.runtime_python
-            and checkout.name == installer.backend_path(checkout.parent).name)
+            and checkout == installer.backend_path(checkout.parent))
 
 
 def analysis_paths(prefs):
@@ -123,6 +137,8 @@ def analysis_paths(prefs):
         paths = managed_paths()
         if paths is None:
             raise ValueError("Click Set Up CorridorKey in the extension preferences first.")
+        if update_available(paths):
+            raise ValueError(f"Click Update {BACKEND_NAME} Backend in the extension preferences before analyzing.")
         python, checkout, ffmpeg = paths
     if prefs.runtime_ffmpeg:
         ffmpeg = Path(bpy.path.abspath(prefs.runtime_ffmpeg)).expanduser()
@@ -140,7 +156,7 @@ class CorridorKeySetup(bpy.types.Operator):
     def description(cls, context, properties):
         if properties.build_native:
             return "Compile and test the optional MPSGraph attention library using Apple's Command Line Tools"
-        if update_available():
+        if update_available(managed_paths()):
             return f"Download and verify the {BACKEND_NAME} backend update. Reuse installed models, Python and PyTorch"
         return cls.bl_description
 
@@ -153,7 +169,7 @@ class CorridorKeySetup(bpy.types.Operator):
         if not bpy.app.online_access:
             self.report({"ERROR"}, "Enable Allow Online Access in Blender's System preferences first.")
             return {"CANCELLED"}
-        if update_available():
+        if update_available(managed_paths()):
             return self.execute(context)
         return context.window_manager.invoke_props_dialog(self, width=360, confirm_text="Download and Install")
 
@@ -254,6 +270,8 @@ class CorridorKeySetup(bpy.types.Operator):
                         self.message = f"{step}/{self.steps} · {label}"
                         self.downloading = step if label.startswith("Downloading") else None
                         self.transfer = None
+                    elif self.downloading == "3" and (model := MODEL_LABELS.get(line.partition(b" ")[0])):
+                        self.message = f"3/{self.steps} · Downloading {model}"
                     elif match := re.fullmatch(rb"Progress (\d+) of (\d+)", line.strip()):
                         current, total = map(int, match.groups())
                         self.transfer = ("Package", current, total) if current < total else None
@@ -265,7 +283,11 @@ class CorridorKeySetup(bpy.types.Operator):
                 self.transfer = ("Models", model_bytes(self.log.parent), MODEL_BYTES)
             if self.transfer:
                 name, current, total = self.transfer
+                if name == "Models" and (self.timing.stage != (name, total) or current != self.timing.current):
+                    self.last_write = time.monotonic()
                 self.timing.observe((name, total), current, total)
+                if name == "Models" and time.monotonic() - self.last_write >= FILE_WAIT_SECONDS:
+                    self.timing.remaining = None
             else:
                 self.timing.observe(None, 0, 0)
         except OSError:
@@ -305,9 +327,7 @@ class CorridorKeySetupCancel(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
-    if paths is _UNSET:
-        paths = managed_paths()
+def draw_setup(layout, prefs, paths, *, busy=False):
     if failed_log and active_setup is None:
         layout.operator("wm.path_open", text="Open Failed Setup Log", icon="TEXT").filepath = str(failed_log)
     if active_setup is not None:
@@ -316,6 +336,8 @@ def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
             name, current, total = active_setup.transfer
             approx = "~" if name == "Models" else ""
             size = analysis.size_label(current) if current else "0 MB"
+            if name == "Models":
+                layout.label(text=model_status(active_setup.timing, active_setup.last_write))
             if total:
                 layout.progress(factor=min(1.0, current / total), type="BAR",
                                 text=f"{name} · {size} / {approx}{analysis.size_label(total)}")
@@ -326,13 +348,7 @@ def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
     elif paths is not None:
         layout.label(text=f"{BACKEND_NAME} runtime and models installed", icon="CHECKMARK")
         if update_available(paths):
-            revision = paths[1].name.removeprefix("backend-")
-            if revision in installer.PREVIOUS_BACKENDS:
-                count = installer.PREVIOUS_BACKENDS.index(revision) + 1
-                message = "1 backend update behind" if count == 1 else f"{count} backend updates behind"
-            else:
-                message = "Backend update available"
-            layout.label(text=message, icon="INFO")
+            layout.label(text="Backend update available", icon="INFO")
             row = layout.row()
             update = row.row()
             update.enabled = not busy
@@ -356,11 +372,9 @@ def draw_setup(layout, prefs, paths=_UNSET, *, busy=False):
         pass
 
 
-def draw_native_attention(layout, prefs, paths=_UNSET, *, busy=False):
+def draw_native_attention(layout, prefs, paths, *, busy=False):
     row = layout.row(align=True)
     row.prop(prefs, "native_attention")
-    if paths is _UNSET:
-        paths = managed_paths()
     if paths is None or prefs.runtime_python or prefs.runtime_checkout:
         return
     installed = setup_macos.native_attention_installed(paths[1])

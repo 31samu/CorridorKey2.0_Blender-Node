@@ -101,16 +101,26 @@ def encode_prores(folder, command):
     folder.rmdir()
 
 
-def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert, command=None):
+def finish_frames(directory, command):
     """Restore strip orientation and convert older backends' output in one pass."""
-    kind = "alpha" if cache_format == "MATTE" else "cutout"
+    config = json.loads((directory / "bake.json").read_text())
+    plan = config["output_plan"]
+    output = directory / "result"
+    geometry = None
+    if config["context"] == "strip":
+        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
+    cache_format, exr_dtype = config["cache_format"], config["exr_dtype"]
+    kind, extension = plan["kind"], plan["format"]
     folder = output / f"baked-input_{kind}_{extension}"
     paths = sorted(folder.glob(f"{kind}_*.{extension}"))
     if geometry is None:
         geometry = [None] * len(paths)
     else:
         canvas = (max(h for _, h, *_ in geometry), max(w for w, *_ in geometry))
-    png = cache_format in ("PNG10", "MATTE", "PRORES")
+        if config.get("preview"):
+            # Compute the canvas from every input, but restore only the playhead.
+            geometry = geometry[:1]
+    png = plan["finish_png"]
     target = output / f"baked-input_{kind}_png" if png else folder
     target.mkdir(exist_ok=True)
     exr_compression = {
@@ -126,7 +136,7 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert,
         path, frame = item
         if frame:
             w, h, left, top, turns = frame
-            if not convert and not turns and (h, w) == canvas:
+            if not plan["convert"] and not turns and (h, w) == canvas:
                 return
         pixels = read_frame(path)
         if pixels is None:
@@ -157,15 +167,10 @@ def finish_frames(output, geometry, extension, cache_format, exr_dtype, convert,
 
 if __name__ == "__main__":
     if sys.argv[1] == "key":
-        geometry_arg = sys.argv[2]
-        output, writer_format, cache_format, exr_dtype = sys.argv[3:7]
-        command = sys.argv[7:]
+        command = sys.argv[3:]
         extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         subprocess.run(command, check=True, **extra)
-        geometry = None if geometry_arg == "-" else json.loads(Path(geometry_arg).read_text())
-        extension = "png" if writer_format in ("PNG", "PNG10", "MATTE") else "exr"
-        convert = writer_format == "ZIP" and cache_format != "ZIP"
-        finish_frames(Path(output), geometry, extension, cache_format, exr_dtype, convert, command)
+        finish_frames(Path(sys.argv[2]), command)
     else:
         fit_frames(
             Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), json.load(sys.stdin),

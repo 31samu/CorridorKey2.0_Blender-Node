@@ -6,14 +6,14 @@ This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](
 
 Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
-**[↓ Manual Download 0.9.33](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.33.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
+**[↓ Manual Download 0.9.45](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.45.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
 
 **Install with Blender updates** \
 Enable *Allow Online Access*. In *Preferences → Get Extensions → Repositories → + → Add Remote Repository*, paste this URL and enable *Check for Updates on Startup*.
 ```text
 https://extensions.e1samu.com/index.json
 ```
-In *Get Extensions* search for *CorridorKey Pytorch Node* and install it. Open its add-on preferences and click *Set Up CorridorKey* if prompted. After an extension update, check there for *Update MPS Backend* or *Update CUDA Backend*.
+In *Get Extensions* search for *CorridorKey 2.0 Node* and install it. Open its add-on preferences and click *Set Up CorridorKey* if prompted. After an extension update, check there for *Update MPS Backend* or *Update CUDA Backend*.
 
 [Switch from manual install to repository updates](Setup.md#switching-from-install-from-disk).
 
@@ -53,6 +53,13 @@ Times are medians of three timed bakes after one warm-up. [Compare the two Macs 
 [Run the benchmark on another device](benchmark/README.md). The newer benches use a Tears of Steel for analysis where old ones used a clip from Pexels (difference should be negligable).
 
 ## notes
+
+Things I want to add:
+- ~~one frame preview~~
+- video tutorial of setup
+- presets? but probably not
+- video/gif/image of up to date node
+- favourable comparison image against normal Key
 
 In the future, I want to support more platforms (please test) but feel free to take anything and do what you want with it. I only wanted a good integration of this amazing keyer in blender, I'm also happy if someone manages a better job (good luck ;)).
 This repository only contains the blender add-on, the backend is downloaded from this Corridorkey fork: https://github.com/31samu/CorridorKey2.0

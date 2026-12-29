@@ -16,8 +16,32 @@ def new_node(addon):
     return tree, source, node
 
 
+def check_hint_upgrade(addon, root):
+    # Recreate the two-choice menu and missing frame socket from 0.9.23.
+    tree, source, node = new_node(addon)
+    tree.use_fake_user = True
+    tree.links.new(source.outputs["Alpha"], node.inputs[addon.ALPHA_HINT])
+    group = node.node_tree
+    group.interface.remove(group.interface.items_tree["Hint Frame"])
+    menu = next(n for n in group.nodes if n.bl_idname == "GeometryNodeMenuSwitch" and "First Frame" in n.inputs)
+    menu.enum_items.remove(menu.enum_items[-1])
+    node.inputs[addon.HINT_FRAMES].default_value = "All Frames"
+    node.overlap = 35
+    path = str(root / "hint.blend")
+    for _ in range(2):
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        node = next(n for n in bpy.data.node_groups["Keying"].nodes if n.bl_idname == addon.NODE_ID)
+        assert node.inputs[addon.HINT_FRAMES].default_value == "All Frames"
+        assert node.inputs[addon.ALPHA_HINT].is_linked and node.overlap == 35
+        assert node.inputs["Hint Frame"].hide
+        assert sum(socket.name == "Hint Frame" for socket in node.inputs) == 1
+    node.inputs[addon.HINT_FRAMES].default_value = "Custom Frame"
+    assert node.inputs[addon.HINT_FRAMES].default_value == "Custom Frame"
+
+
 def check_overlap(addon, root):
-    from extension import refresh_overlap
+    from extension import refresh_node_controls
     # Simulate updating the extension with a pre-panel node already on screen.
     with patch("extension.add_overlap_panel"):
         tree, _, node = new_node(addon)
@@ -29,14 +53,22 @@ def check_overlap(addon, root):
     node.carry_confidence = 0.75
     tree.links.remove(node.inputs["Image"].links[0])
     addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
-    refresh_overlap()
+    refresh_node_controls()
     assert len(node.panel_states) == 3 and not node.panel_states[-1].is_collapsed
     assert node.overlap == 35 and node.carry_confidence == 0.75
     for mode in ("Custom Frame", "All Frames", "First Frame", "Custom Frame"):
         node.inputs[addon.HINT_FRAMES].default_value = mode
-        addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
-        refresh_overlap()
-        assert node.inputs["Hint Frame"].hide == (mode != "Custom Frame")
+        layout = Mock()
+        addon.CorridorKeyNode.draw_buttons(node, bpy.context, layout)
+        refresh_node_controls()
+        assert node.inputs["Hint Frame"].hide
+        row = layout.column.return_value.row.return_value
+        if mode == "Custom Frame":
+            row.prop.assert_called_once_with(node, "hint_frame")
+            row.operator.assert_called_once_with("node.corridorkey_use_current_frame", text="", icon="TIME")
+            assert row.operator.return_value.node_name == node.name
+        else:
+            row.operator.assert_not_called()
     assert not node.inputs["Hint Frame"].is_inactive
     node.inputs["Hint Frame"].default_value = 47
     assert node.hint_frame == 47
@@ -59,7 +91,7 @@ def check_overlap(addon, root):
         node.inputs[names[0]].default_value = overlap
         node.inputs[names[1]].default_value = carry
         addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
-        refresh_overlap()
+        refresh_node_controls()
         assert (node.overlap, node.carry_hint) == (overlap, carry)
         assert all(not node.inputs[name].hide for name in names)
         assert tuple(not node.inputs[name].is_inactive for name in names) == expected
@@ -86,7 +118,6 @@ def check_defaults(addon, root):
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 13, 27
         tree, source, original = new_node(addon)
-        assert original.node_tree["corridorkey_layout"] == 1
         assert original.temporal == "1"
         assert not hasattr(original, "larger_batches")
         assert prefs.default_larger_batches == addon.runtime_target.is_mps()
@@ -192,24 +223,38 @@ def check_copy(addon, root):
     assert addon.has_bake(bpy.data.node_groups[copy_name].nodes[name])
 
 
-def check_inputs(addon, root):
+def check_snapshot_bake(addon, root):
     tree, source, node = new_node(addon)
-
-    def snapshot():
-        return addon.analysis_inputs(node, bpy.context.scene, {"context": "effect"})
-
-    before = snapshot()
-    node.inputs[addon.GARBAGE_MASK].default_value = 0.25
-    node.inputs[addon.DESPILL_STRENGTH].default_value = 0.2
-    assert snapshot() == before
-    source.frame_offset += 1
-    assert snapshot() != before
-    before = snapshot()
-    source.image = source.image.copy()
-    assert snapshot() != before
-    before = snapshot()
-    tree.links.new(tree.nodes.new("CompositorNodeImage").outputs[0], node.inputs["Image"])
-    assert snapshot() != before
+    scene = bpy.context.scene
+    sequences = addon.torch_backend.output_sequences(root / "result", "PNG")
+    folder = sequences[0].folder
+    folder.mkdir(parents=True)
+    for index in range(3):
+        source.image.save(filepath=str(folder / f"{index:06d}.png"))
+    editor = scene.sequence_editor_create()
+    strip = editor.strips.new_image("Plate", str(folder / "000000.png"), 1, 10)
+    strip.right_handle = 16
+    strip.modifiers.new("Keying", "COMPOSITOR").node_group = tree
+    node.custom_range = True
+    node.start_frame, node.bake_end = 11, 13
+    job = SimpleNamespace(
+        process=Mock(returncode=0), cancelled=False, window_manager=Mock(), timer=None,
+        runtime_lock=None, area=None, node_key=addon.node_key(node), scene_uid=scene.session_uid,
+        config={"context": "strip", "strip": strip.name}, strip_pointer=strip.as_pointer(),
+        strip_offset=1, destination=root, discard_inputs=False, sequences=sequences,
+        start_frame=11, frame_count=3, show_time_estimate=False, feedback=None, report=Mock(),
+    )
+    tree.links.remove(node.inputs["Image"].links[0])
+    node.resolution_percent = 50
+    strip.name = "Renamed"
+    strip.content_start += 7
+    editor.active_strip = None
+    assert addon.CorridorKeyAnalyze.finish(job) == {"FINISHED"}
+    job.report.assert_not_called()
+    assert addon.has_bake(node) and not node.status
+    assert (node.start_frame, node.bake_end) == (18, 20)
+    assert node.node_tree["bake_strip"] == strip.name and node.node_tree["bake_offset"] == 1
+    assert all(node.node_tree.nodes[seq.node_name].frame_start == 18 for seq in sequences)
 
 
 def check_analysis_status(addon, root):
@@ -372,7 +417,6 @@ def check_release_after_job(addon, root):
     job.feedback = addon.torch_backend.WindowFeedback(dict(first=1, last=2, carry_hint=True, hint=dict(every_frame=False)))
     job.log.write_bytes(b"Auto VRAM: 3.0 GB available at 512x256 -> hann_chunk=1, hann_stride=1, low_vram=True\n"
                         b"[WARNING] Even a single-frame window may not fit this GPU at this resolution.\n")
-    job.inputs_at_start = addon.analysis_inputs(node, scene, job.config)
     job.finish = addon.CorridorKeyAnalyze.finish.__get__(job)
     prefs = SimpleNamespace(keep_model_loaded=False)
     context = SimpleNamespace(preferences=SimpleNamespace(addons={addon.ADDON_ID: SimpleNamespace(preferences=prefs)}))
@@ -386,7 +430,6 @@ def check_release_after_job(addon, root):
         assert addon.CorridorKeyAnalyze.modal(job, context, SimpleNamespace(type="TIMER")) == {"FINISHED"}
         publish.assert_called_once()
         finish.assert_called_once()
-    assert "window_summary" not in node.node_tree
     assert job.feedback.memory_warning
     assert node.node_tree["window_warning"] == "Hint affects one frame only"
     assert frame.is_file() and not marker.exists()
@@ -464,7 +507,7 @@ def check_register_rollback(addon, root):
 
 def check_hidden_group(addon, root):
     from bl_ui import node_add_menu
-    from extension import refresh_overlap
+    from extension import refresh_node_controls
 
     def listed_groups(edit_tree):
         shown = []
@@ -489,7 +532,7 @@ def check_hidden_group(addon, root):
     node.node_tree.name = "CorridorKey2.0"
     tree.links.remove(node.inputs["Image"].links[0])
     addon.CorridorKeyNode.draw_buttons(node, bpy.context, Mock())
-    refresh_overlap()
+    refresh_node_controls()
     assert node.node_tree.name.startswith(".")
     assert listed_groups(tree) == ["UserGroup"]
 
@@ -513,17 +556,6 @@ def check_hidden_group(addon, root):
 
 def check_overlap_startup(addon, root):
     from extension import jobs
-
-    # Detection checks infer.py for CORRIDORKEY_WAIT_INPUT_READY.
-    old_checkout = root / "old"
-    old_checkout.mkdir()
-    (old_checkout / "infer.py").write_text("print('legacy')\n")
-    assert not jobs.backend_supports_wait_ready(old_checkout)
-
-    new_checkout = root / "new"
-    new_checkout.mkdir()
-    (new_checkout / "infer.py").write_text("CORRIDORKEY_WAIT_INPUT_READY\n")
-    assert jobs.backend_supports_wait_ready(new_checkout)
 
     event = SimpleNamespace(type="TIMER")
 
@@ -582,3 +614,37 @@ def check_overlap_startup(addon, root):
     assert stop.call_count == 2
     stop.assert_any_call(bake_proc)
     stop.assert_any_call(backend_proc)
+
+    # The backend may finish while Blender is still shutting down after bake.ready.
+    prefs = SimpleNamespace(keep_model_loaded=True)
+    context = SimpleNamespace(preferences=SimpleNamespace(
+        addons={addon.ADDON_ID: SimpleNamespace(preferences=prefs)}))
+    for persistent in (False, True):
+        for bake_exit in (0, 1):
+            job, bake_proc, backend_proc = make_job(bake_rc=None, backend_rc=None if persistent else 0)
+            job.bake_ready.touch()
+            if persistent:
+                job.completion = root / "scratch" / "complete"
+                job.completion.touch()
+            with (patch.object(jobs.process_control, "stop_and_wait") as stop,
+                  patch.object(jobs.model_session, "finish") as release):
+                assert addon.CorridorKeyAnalyze.modal(job, context, event) == {"PASS_THROUGH"}
+                assert job.baking and job.process is bake_proc
+                stop.assert_not_called()
+                release.assert_not_called()
+                job.finish.assert_not_called()
+                bake_proc.poll.return_value = bake_proc.returncode = bake_exit
+                addon.CorridorKeyAnalyze.modal(job, context, event)
+                job.finish.assert_called_once()
+                if bake_exit:
+                    assert job.baking and job.process is bake_proc
+                    stop.assert_called_once_with(backend_proc)
+                else:
+                    assert not job.baking and job.process is backend_proc
+                    stop.assert_not_called()
+                    if persistent:
+                        release.assert_called_once_with(backend_proc, True)
+            if persistent:
+                job.completion.unlink()
+            job.bake_ready.unlink()
+            job.bake_abort.unlink(missing_ok=True)

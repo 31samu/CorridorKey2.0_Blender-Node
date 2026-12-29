@@ -1,12 +1,12 @@
-# PyTorch setup
+# CorridorKey 2.0 Node setup
 
-[Download the 0.9.33 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.33.zip) for Blender 5.3 or later.
+[Download the 0.9.45 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.45.zip) for Blender 5.3 or later.
 
 ### Pre-1.0 compatibility
 
 We aim to preserve existing nodes, settings, connections, and compatible bakes across updates. During pre-1.0 development, some changes may still require manual adjustments or a new bake. Save a copy of important `.blend` files before upgrading.
 
-After installing or updating the extension, click **Update MPS Backend** or **Update CUDA Backend** if the button appears in the add-on preferences. For recognized installations, preferences show how many distinct backend updates you’re behind. **View Changes** opens the full [MPS branch history](https://github.com/31samu/CorridorKey2.0/commits/mps-optimized/), which may include changes newer than this extension. Version 0.9.1 and later require the updated backend for analysis below 100%. Managed optimizations, native cache formats, and **Keep Model Loaded** target only the pinned backend for the installed extension version.
+After installing or updating the extension, click **Update MPS Backend** or **Update CUDA Backend** if the button appears in the add-on preferences. The button appears when the managed backend differs from the revision specified by the installed extension. **View Changes** opens the full [MPS branch history](https://github.com/31samu/CorridorKey2.0/commits/mps-optimized/), which may include changes newer than this extension. New managed analyses require that revision at every resolution. Existing bakes remain playable. Managed optimizations, native cache formats, and **Keep Model Loaded** target only the pinned backend for the installed extension version.
 
 ### Upgrading from the MPS extension
 
@@ -24,9 +24,9 @@ In Blender 5.3 or later, enable **Allow Online Access**. Use Apple Silicon for M
    https://extensions.e1samu.com/index.json
    ```
 
-2. Search **Get Extensions** for **CorridorKey PyTorch Node** and click **Install**. For a manual installation, choose **Install from Disk** and select the ZIP instead. Manual installations do not receive repository updates.
-3. In **Preferences → Add-ons**, expand the CorridorKey PyTorch add-on and click **Set Up CorridorKey** if the runtime and models are missing. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. Allow about 6 GB of downloads on Mac or 9 GB on Windows. Preferences show elapsed time, individual package downloads and estimated progress through the 5.1 GB of model files. Progress can pause while files are unpacked or verified. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
-4. In the scene compositor or a top-level Sequencer strip compositor modifier, choose **Add → Keying → CorridorKey2.0 (MPS)** on Mac or **CorridorKey2.0 (CUDA)** on Windows. Connect the footage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
+2. Search **Get Extensions** for **CorridorKey 2.0 Node** and click **Install**. For a manual installation, choose **Install from Disk** and select the ZIP instead. Manual installations do not receive repository updates.
+3. In **Preferences → Add-ons**, expand the CorridorKey 2.0 Node add-on and click **Set Up CorridorKey** if the runtime and models are missing. Setup installs a separate Python environment, PyTorch, FFmpeg, and the original CorridorKey and foundation models. Allow about 6 GB of downloads on Mac or 9 GB on Windows. Preferences show elapsed time, individual package downloads and estimated progress through the 5.1 GB of model files. The model speed is the average saved to disk. Downloads can continue while the downloader buffers data. After 10 seconds without a file size change, the remaining time gives way to a wait timer until progress resumes. **Open Downloaded Runtime Folder** opens the runtime and setup logs.
+4. In the scene compositor or a top-level Sequencer strip compositor modifier, choose **Add → Keying → CorridorKey 2.0**. Connect the footage, choose the frame range, and click **Analyze**. The **Image** output is the despilled cutout. Under **Additional Outputs**, the node exposes **Matte**, **Raw Foreground**, and **Edges**.
 
 ### Switching from Install from Disk
 
@@ -42,11 +42,11 @@ In **Get Extensions**, use **Refresh Remote** to check manually or enable startu
 
 Version 0.9.1 includes the 0.8.14 fix for an MPS padding error that could produce incorrect mattes at 3840 × 2160 and other affected sizes. Install the extension and update the managed backend to get the fix. Existing bakes stay unchanged. Use **Clear Bake** and **Analyze** to regenerate affected frames at their original resolution.
 
-Update the extension in Blender or install the latest PyTorch ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/e51434b1e6ffacc270f5c77630a2f1875ec4964c), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Updating the backend alone should leave existing bakes usable.
+Update the extension in Blender or install the latest extension ZIP and click **Update MPS Backend** on macOS or **Update CUDA Backend** on Windows in the add-on preferences with **Allow Online Access** enabled. The updater downloads the [pinned fork](https://github.com/31samu/CorridorKey2.0/tree/1838a960f759343326d1959f6f7d2a7fec84d04c), checks its SHA-256 checksum and verifies it before switching. Your existing Python environment, FFmpeg and model files stay in place. Keep the original runtime folders. Upgraded installations can still use the models stored there. On Windows, setup uses hard links to reuse local model files. If the file system does not support hard links, allow extra space for a copy. Updating the backend alone should leave existing bakes usable.
 
 On MPS, version 0.7.12 streams weights directly into memory at the precision used for inference. With **Optimize MPS Inference** enabled, low-memory runs can start processing motion while the remaining weights load. No additional model download or setting is needed. [Startup measurements](performance.md#mps-startup-in-0712)
 
-Until the update succeeds, analysis continues with the previous backend. Blender instances can analyze concurrently. Wait for all managed analyses to finish before starting setup or an update. Setup unloads any kept model in the current instance first. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
+On a linked, unbaked node, **Update Backend** replaces **Analyze** until the managed backend matches. Click it to start the update. Blender instances can analyze concurrently. Wait for all managed analyses to finish before starting setup or an update. Setup unloads any kept model in the current instance first. If the update fails, use **Open Failed Setup Log** and retry. Custom Python and checkout paths bypass the managed optimizations.
 
 ### Repeated analyses
 
@@ -64,7 +64,17 @@ In the add-on preferences, **Show Time Estimate** and **Show Storage Estimate** 
 
 With **Show Time Estimate** on, a successful bake provides a timing sample for similar settings. The estimate scales with frame count and appears as **~32s** or **~1m 05s**. Model loading, memory pressure and source complexity can affect the actual time. The extension keeps the latest sample for up to 50 configurations in a local `timing.json` beside its runtime. Only settings and durations are stored. Turning the option off stops reading and updating the file and keeps existing samples for later.
 
-**Analyze** ignores render borders. One progress bar covers the whole job. Baking takes the first 10%, analysis the next 80%, and export the last 10%. These are approximate shares of work. The node shows elapsed time and an estimate for the current stage once enough progress samples arrive. Blender’s bottom-right status bar shows the same stage and estimate across workspaces. Click **×** there to cancel analysis. Both displays work even with **Show Time Estimate** off. If you reconnect the footage or change tracked inputs during analysis, the node warns you and leaves the completed files in **Cache Folder**. Run **Analyze** again for the new inputs.
+#### Preview
+
+**Preview** reconstructs and saves only the current frame, then holds it across the timeline. **Single Frame** uses just that input. **Four Frames** and **Fit to Memory** use the current frame and up to three following frames. **Custom** uses the configured window size up to four frames. The input stops at the analysis or strip end. Outside the analysis range, Preview uses the current frame alone. Older custom backends without `--preview_first_frame` also use one input.
+
+A single Alpha Hint is sampled at the playhead, even in Custom Frame mode. **All Frames** supplies a hint for each input. A longer analysis can differ when it includes earlier frames, larger windows or carried hints.
+
+With Matte Only selected, Preview saves a color PNG so the foreground stays frozen too. Click **Clear Preview** to return to your original analysis range and hint settings.
+
+**Analyze** ignores render borders. One progress bar covers the whole job. Baking takes the first 10%, analysis the next 80%, and export the last 10%. These are approximate shares of work. The node shows elapsed time and an estimate for the current stage once enough progress samples arrive. Blender’s bottom-right status bar shows the same stage and estimate across workspaces. Click **×** there to cancel analysis. Both displays work even with **Show Time Estimate** off.
+
+**Analyze** saves a snapshot of the project when you start. The completed bake attaches to the node even if you edit or reconnect its inputs during analysis. Moving a Sequencer strip moves the bake with it. To include later edits, choose **Clear Bake** and **Analyze** again.
 
 ### Analysis settings
 
@@ -82,7 +92,7 @@ All three settings stay visible when the panel is open. Unavailable settings are
 
 Under **Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, **All Frames** to sample it throughout the range, or **Custom Frame** to pick a single frame. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint during analysis.
 
-For **Custom Frame**, update the backend in preferences. Enter the timeline number in **Hint Frame**, directly below **Hint Frames**. You can also scrub to a clear frame, right-click the node and choose **Use Current Frame**. The frame must be inside the range. Scrubbing afterward leaves the selection fixed. Analysis starts at that frame and runs backward and forward. To carry the hint across windows, use **Four Frames** with 50% overlap and **Carry Hint** enabled. With a one-frame window, including when **Fit to Memory** chooses one, only the selected frame receives the hint.
+For **Custom Frame**, update the backend in preferences. Enter the timeline number in **Hint Frame** or scrub to a clear frame and click the clock beside the field. You can also right-click the node and choose **Use Current Frame**. The frame must be inside the range. Scrubbing afterward leaves the selection fixed. Analysis starts at that frame and runs backward and forward. To carry the hint across windows, use **Four Frames** with 50% overlap and **Carry Hint** enabled. With a one-frame window, including when **Fit to Memory** chooses one, only the selected frame receives the hint.
 
 For Apple Vision Mask, connect its **Matte** output to **Alpha Hint**. **First Frame** samples only the first frame of the analysis range. With single-frame processing, later frames receive no hint. Choose **All Frames** for a moving mask. If a previous bake has blank frames, clear the CorridorKey bake and analyze again after updating the extension.
 
@@ -98,7 +108,7 @@ Expand **Node Defaults** in the add-on preferences to set Analysis Resolution, T
 
 ### Cache format
 
-**Cache → Cache Format** in the PyTorch add-on preferences affects new bakes. Input plates remain scene-linear EXRs in every mode.
+**Cache → Cache Format** in the add-on preferences affects new bakes. Input plates remain scene-linear EXRs in every mode.
 
 | Format | When to use it |
 | --- | --- |
@@ -114,7 +124,7 @@ Existing full 16-bit RGBA PNG bakes still load. The old preference switches to C
 
 **Cache → EXR Precision** offers 16-bit float (default) and 32-bit float for both EXR modes. Managed scene bakes write ProRes directly. Sequencer bakes restore strip orientation in temporary 16-bit PNG frames before encoding a single MOV. The encoder removes these frames after success. Custom FFmpeg builds need the `prores_ks` encoder. For older backends and custom paths, the add-on converts the compressed EXR output when needed. Allow additional temporary space for conversion.
 
-**Reset Settings** restores all PyTorch add-on preferences, including custom paths. It keeps existing nodes, baked files, installed models and the downloaded runtime.
+**Reset Settings** restores all add-on preferences, including custom paths. It keeps existing nodes, baked files, installed models and the downloaded runtime.
 
 ### MPS performance options
 

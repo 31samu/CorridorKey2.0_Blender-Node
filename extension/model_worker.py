@@ -59,11 +59,7 @@ def run_job(directory, argv, strip):
     if strip:
         from fit_bake import finish_frames
 
-        config = json.loads((directory / "bake.json").read_text())
-        fmt = config["cache_format"]
-        geometry = json.loads((directory / "baked-input" / "geometry.json").read_text())
-        extension = "png" if fmt in ("PNG10", "MATTE", "PRORES") else "exr"
-        finish_frames(directory / "result", geometry, extension, fmt, config["exr_dtype"], False, argv)
+        finish_frames(directory, argv)
 
 
 def main():
