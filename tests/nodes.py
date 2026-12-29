@@ -61,14 +61,8 @@ def check_overlap(addon, root):
         layout = Mock()
         addon.CorridorKeyNode.draw_buttons(node, bpy.context, layout)
         refresh_node_controls()
-        assert node.inputs["Hint Frame"].hide
-        row = layout.column.return_value.row.return_value
-        if mode == "Custom Frame":
-            row.prop.assert_called_once_with(node, "hint_frame")
-            row.operator.assert_called_once_with("node.corridorkey_use_current_frame", text="", icon="TIME")
-            assert row.operator.return_value.node_name == node.name
-        else:
-            row.operator.assert_not_called()
+        assert node.inputs["Hint Frame"].hide == (mode != "Custom Frame")
+        layout.column.return_value.row.return_value.prop.assert_not_called()
     assert not node.inputs["Hint Frame"].is_inactive
     node.inputs["Hint Frame"].default_value = 47
     assert node.hint_frame == 47

@@ -318,9 +318,9 @@ def sync_hint_frame(node):
         group = next(n for n in tree.nodes if n.type == "GROUP_INPUT")
         settings = next(n for n in tree.nodes if n.label == ANALYSIS_SETTINGS)
         tree.links.new(group.outputs[name], settings.inputs["Z"])
-    # The node draws the value beside its clock button. Keep existing links accessible.
+    # Keep linked inputs visible so they can be disconnected in any mode.
     if not node.inputs[name].is_linked:
-        node.inputs[name].hide = True
+        node.inputs[name].hide = node.inputs[HINT_FRAMES].default_value != CUSTOM_FRAME
 
 
 def add_live_despill(tree):

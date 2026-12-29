@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "corridorkey_pytorch_compositor"
-version = "0.9.45"
+version = "0.9.47"
 name = "CorridorKey 2.0 Node"
 tagline = "Key green- and blue-screen footage with CorridorKey 2.0"
 maintainer = "Samuel Kremer (31samu)"

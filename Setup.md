@@ -1,6 +1,6 @@
 # CorridorKey 2.0 Node setup
 
-[Download the 0.9.45 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.45.zip) for Blender 5.3 or later.
+[Download the 0.9.47 public beta ZIP](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.47.zip) for Blender 5.3 or later.
 
 ### Pre-1.0 compatibility
 
@@ -92,7 +92,7 @@ All three settings stay visible when the panel is open. Unavailable settings are
 
 Under **Alpha Hint Settings**, connect a rough matte to **Alpha Hint**. Choose **First Frame** to sample it at **Start Frame**, **All Frames** to sample it throughout the range, or **Custom Frame** to pick a single frame. **Alpha Hint Confidence** defaults to 0.8. Set it to zero to skip the hint during analysis.
 
-For **Custom Frame**, update the backend in preferences. Enter the timeline number in **Hint Frame** or scrub to a clear frame and click the clock beside the field. You can also right-click the node and choose **Use Current Frame**. The frame must be inside the range. Scrubbing afterward leaves the selection fixed. Analysis starts at that frame and runs backward and forward. To carry the hint across windows, use **Four Frames** with 50% overlap and **Carry Hint** enabled. With a one-frame window, including when **Fit to Memory** chooses one, only the selected frame receives the hint.
+For **Custom Frame**, update the backend in preferences. Enter the timeline number in **Hint Frame** directly below **Hint Frames**. To use the playhead position, right-click **Hint Frame** or the node and choose **Use Current Frame**. The frame must be inside the range. Scrubbing afterward leaves the selection fixed. Analysis starts at that frame and runs backward and forward. To carry the hint across windows, use **Four Frames** with 50% overlap and **Carry Hint** enabled. With a one-frame window, including when **Fit to Memory** chooses one, only the selected frame receives the hint.
 
 For Apple Vision Mask, connect its **Matte** output to **Alpha Hint**. **First Frame** samples only the first frame of the analysis range. With single-frame processing, later frames receive no hint. Choose **All Frames** for a moving mask. If a previous bake has blank frames, clear the CorridorKey bake and analyze again after updating the extension.
 

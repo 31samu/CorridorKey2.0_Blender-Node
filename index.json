@@ -8,7 +8,7 @@
       "id": "corridorkey_pytorch_compositor",
       "name": "CorridorKey 2.0 Node",
       "tagline": "Key green- and blue-screen footage with CorridorKey 2.0",
-      "version": "0.9.45",
+      "version": "0.9.47",
       "type": "add-on",
       "maintainer": "Samuel Kremer (31samu)",
       "license": [
@@ -26,9 +26,9 @@
         "macos-arm64",
         "windows-x64"
       ],
-      "archive_url": "./corridorkey_pytorch_compositor-0.9.45.zip",
-      "archive_size": 74133,
-      "archive_hash": "sha256:b97eb7e744f2d4b8511c9a4ff0a368c1cecbd38183e4382981540b620cb84d1b"
+      "archive_url": "./corridorkey_pytorch_compositor-0.9.47.zip",
+      "archive_size": 74241,
+      "archive_hash": "sha256:6508dcf06597579947f69d253c7d64b5100d8ced710cc36ff02d4091638a6f87"
     }
   ]
 }

@@ -3,7 +3,7 @@
 from importlib import import_module
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bpy
 
@@ -16,7 +16,7 @@ def config_for(addon, node, root):
 
 
 def check_custom_hint(addon, root):
-    from extension import hint_warning
+    from extension import draw_hint_field_menu, hint_warning
     from extension.jobs import CorridorKeyUseCurrentFrame
 
     tree, source, node = new_node(addon)
@@ -28,7 +28,16 @@ def check_custom_hint(addon, root):
     node.start_frame, node.bake_end = 11, 17
     scene.frame_set(15)
     context = SimpleNamespace(scene=scene, space_data=SimpleNamespace(edit_tree=tree, node_tree=tree))
-    op = SimpleNamespace(node_name=node.name)
+    context.active_node = source
+    menu = Mock()
+    context.button_pointer = node.inputs[addon.HINT_CONFIDENCE]
+    draw_hint_field_menu(menu, context)
+    menu.layout.operator.assert_not_called()
+    context.button_pointer = node.inputs["Hint Frame"]
+    draw_hint_field_menu(menu, context)
+    menu.layout.operator.assert_called_once_with(CorridorKeyUseCurrentFrame.bl_idname, icon="TIME")
+    op = menu.layout.operator.return_value
+    assert op.node_name == node.name
     assert CorridorKeyUseCurrentFrame.execute(op, context) == {"FINISHED"}
     scene.frame_set(12)
     config = config_for(addon, node, root)

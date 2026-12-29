@@ -6,7 +6,7 @@ This is a Blender add-on integration of CorridorKey2.0 by Niko Pueringer [🔗](
 
 Check out the offical plugin from CorridorCrew: https://corridorkey.com/
 
-**[↓ Manual Download 0.9.45](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.45.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
+**[↓ Manual Download 0.9.47](https://raw.githubusercontent.com/31samu/CorridorKey2.0_Blender-Node/main/corridorkey_pytorch_compositor-0.9.47.zip)** · Setup and upgrades [🔗](Setup.md) · Run the benchmark [🔗](benchmark/README.md)
 
 **Install with Blender updates** \
 Enable *Allow Online Access*. In *Preferences → Get Extensions → Repositories → + → Add Remote Repository*, paste this URL and enable *Check for Updates on Startup*.

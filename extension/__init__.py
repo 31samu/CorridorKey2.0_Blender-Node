@@ -223,10 +223,6 @@ class CorridorKeyNodeBase:
         if self.temporal == "CUSTOM":
             fields.prop(self, "window_size")
         frame_socket = self.inputs.get(HINT_FRAME["name"])
-        if hint_mode and hint_mode.default_value == CUSTOM_FRAME and not (frame_socket and frame_socket.is_linked):
-            row = fields.row(align=True)
-            row.prop(self, "hint_frame")
-            row.operator(jobs.CorridorKeyUseCurrentFrame.bl_idname, text="", icon="TIME").node_name = self.name
         warning = self.node_tree.get("window_warning", "") if baked else ""
         if job and job.feedback:
             warning = job.feedback.warning
@@ -241,7 +237,11 @@ class CorridorKeyNodeBase:
         missing = not combine and OVERLAP["name"] not in self.inputs and ANALYSIS_SETTINGS in self.outputs
         stale = combine and tuple(s.is_linked for s in combine.inputs) != overlap_enabled(self)
         unhidden = not self.node_tree.name.startswith(".")
-        stale_hint = hint_mode and (not frame_socket or (not frame_socket.is_linked and not frame_socket.hide))
+        stale_hint = hint_mode and (
+            not frame_socket or (
+                not frame_socket.is_linked and frame_socket.hide != (hint_mode.default_value != CUSTOM_FRAME)
+            )
+        )
         if (missing or stale or unhidden or stale_hint) and self.id_data.is_editable and self.node_tree.is_editable:
             pending_node_controls.add(node_key(self))
             if not bpy.app.timers.is_registered(refresh_node_controls):
@@ -341,12 +341,24 @@ def draw_cache_folder(layout, directory):
 
 
 def draw_hint_menu(self, context):
-    node = getattr(context, "active_node", None)
+    draw_hint_action(self.layout, getattr(context, "active_node", None))
+
+
+def draw_hint_field_menu(self, context):
+    socket = getattr(context, "button_pointer", None)
+    if not isinstance(socket, bpy.types.NodeSocketInt) or socket.name != HINT_FRAME["name"]:
+        return
+    if socket.is_output or socket.id_data != getattr(context.space_data, "edit_tree", None):
+        return
+    draw_hint_action(self.layout, socket.node)
+
+
+def draw_hint_action(layout, node):
     if not node or node.bl_idname not in NODE_IDS or not node.node_tree:
         return
     mode = node.inputs.get(HINT_FRAMES)
     if mode and mode.default_value == CUSTOM_FRAME and node_key(node) not in JOBS and not has_bake(node):
-        self.layout.operator(jobs.CorridorKeyUseCurrentFrame.bl_idname, icon="TIME").node_name = node.name
+        layout.operator(jobs.CorridorKeyUseCurrentFrame.bl_idname, icon="TIME").node_name = node.name
 
 
 def draw_keying_menu(self, context):
@@ -395,6 +407,7 @@ def register():
         for collection, callback in (
             (bpy.types.STATUSBAR_HT_header, jobs.draw_analysis_status),
             (bpy.types.NODE_MT_context_menu, draw_hint_menu),
+            (bpy.types.UI_MT_button_context_menu, draw_hint_field_menu),
             (bpy.types.NODE_MT_category_compositor_keying, draw_keying_menu),
             (bpy.app.handlers.load_post, restore_node_state),
             (bpy.app.handlers.depsgraph_update_pre, cache.sync_strip_bakes),
@@ -427,6 +440,7 @@ def unregister():
     bpy.app.handlers.depsgraph_update_pre.remove(cache.sync_strip_bakes)
     bpy.types.STATUSBAR_HT_header.remove(jobs.draw_analysis_status)
     bpy.types.NODE_MT_context_menu.remove(draw_hint_menu)
+    bpy.types.UI_MT_button_context_menu.remove(draw_hint_field_menu)
     bpy.types.NODE_MT_category_compositor_keying.remove(draw_keying_menu)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
